@@ -3143,6 +3143,105 @@ async function run() {
     }
   });
 
+  await test('Regression: gen_metadata.size=0 preserves exact contentHash across v2 delta apply (zero repeat downloads) & wireSize download progress', async () => {
+    const sqlite = require('node:sqlite');
+    const origFetch = global.fetch;
+    const root = mkTempDir('agy-gensize0-');
+    const tmp = path.join(root, 'tmp');
+    fs.mkdirSync(tmp, { recursive: true });
+    try {
+      const dbPath = path.join(root, 'real-gen0.db');
+      const db0 = new sqlite.DatabaseSync(dbPath);
+      db0.exec(`
+        CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+        CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0,
+          has_subtrajectory numeric NOT NULL DEFAULT false, metadata blob, error_details blob, permissions blob,
+          task_details blob, render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0);
+        CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);
+        CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+        CREATE TABLE parent_references (idx integer PRIMARY KEY, data blob);
+        CREATE TABLE trajectory_metadata_blob (id text PRIMARY KEY, data blob);
+        CREATE TABLE battle_mode_infos (idx integer PRIMARY KEY, data blob);
+      `);
+      db0.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 4, 1)').run('traj-g0', 'gen0-chat');
+      db0.prepare('INSERT INTO steps VALUES (0, 15, 3, 0, ?, NULL, NULL, NULL, NULL, ?, 0)').run(Buffer.from('m0'), Buffer.from('step-0'));
+      // Real Antigravity DBs store size = 0 on gen_metadata rows even when data has >1000 bytes!
+      db0.prepare('INSERT INTO gen_metadata VALUES (0, ?, 0)').run(Buffer.from('g0-payload-'.repeat(120)));
+      db0.close();
+      const baseBytes = fs.readFileSync(dbPath);
+      const baseDig = sqliteHelper.computeConversationDigest(baseBytes, tmp);
+      const baseRowIdx = sqliteHelper.computeConversationRowIndex(baseBytes, tmp);
+
+      // Append step 1 + gen_metadata row 1 with size = 0 (non-empty data!)
+      const db1 = new sqlite.DatabaseSync(dbPath);
+      db1.prepare('INSERT INTO steps VALUES (1, 15, 3, 0, ?, NULL, NULL, NULL, NULL, ?, 0)').run(Buffer.from('m1'), Buffer.from('step-1'));
+      db1.prepare('INSERT INTO gen_metadata VALUES (1, ?, 0)').run(Buffer.from('g1-payload-'.repeat(130)));
+      db1.close();
+      const nextBytes = fs.readFileSync(dbPath);
+      const nextDig = sqliteHelper.computeConversationDigest(nextBytes, tmp);
+
+      const delta = sqliteHelper.extractConversationDelta(nextBytes, {
+        fromStep: baseDig.stepCount,
+        prevGenCount: baseDig.genCount,
+        prevRowIndex: baseRowIdx,
+        expectedFromHash: baseDig.contentHash
+      }, tmp);
+      assert.ok(delta && delta.gzippedBytes.length > 0);
+
+      // Applying the delta onto baseBytes MUST match nextDig.contentHash EXACTLY (size=0 must NOT be turned into data.length!)
+      const applied = sqliteHelper.applyConversationDeltas(baseBytes, [delta.gzippedBytes], tmp, {
+        verifyPrefix: true,
+        truncateTails: false,
+        expectedFinalHash: nextDig.contentHash
+      });
+      assert.ok(applied && applied.digest, 'Delta apply must succeed with strict expectedFinalHash even when gen_metadata.size === 0');
+      assert.equal(applied.digest.contentHash, nextDig.contentHash, 'contentHash after delta apply must match PC hash byte-for-byte');
+
+      // Verify SQLite row literally still has size === 0
+      const checkPath = path.join(root, 'applied.db');
+      fs.writeFileSync(checkPath, applied.dbBytes);
+      const vdb = new sqlite.DatabaseSync(checkPath, { readOnly: true });
+      const row1 = vdb.prepare('SELECT size, LENGTH(data) AS len FROM gen_metadata WHERE idx = 1').get();
+      vdb.close();
+      assert.equal(row1.size, 0, 'gen_metadata.size must stay 0, never overwritten with data.length');
+      assert.ok(row1.len > 1000);
+
+      // Verify GitHubProvider downloadFile reports compressed wireSize (not uncompressed DB size!) for chunked gzipped downloads
+      const zlib = require('node:zlib');
+      const bigRaw = Buffer.from('compressible-chat-step-content-'.repeat(60000), 'utf8'); // ~1.86 MB raw
+      const bigGz = zlib.gzipSync(bigRaw, { level: 6 }); // ~10 KB? Make ~650 KB gz -> 2 chunks
+      const mixedRaw = Buffer.concat([require('node:crypto').randomBytes(600 * 1024), Buffer.from('A'.repeat(2 * 1024 * 1024))]); // 2.6 MB raw -> ~605 KB gz (2 chunks!)
+      const mixedGz = zlib.gzipSync(mixedRaw, { level: 6 });
+      const c0 = mixedGz.subarray(0, 512 * 1024);
+      const c1 = mixedGz.subarray(512 * 1024);
+      global.fetch = async (url) => {
+        const u = String(url);
+        const mk = (d) => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify(d) });
+        if (u.includes('/git/blobs/sha-c0')) return mk({ content: c0.toString('base64'), encoding: 'base64' });
+        if (u.includes('/git/blobs/sha-c1')) return mk({ content: c1.toString('base64'), encoding: 'base64' });
+        throw new Error('Unexpected url: ' + u);
+      };
+      const gh = new GitHubProvider({ githubRepo: 'a/b', githubBranch: 'main', githubBasePath: 's', githubToken: 'ghp_t' });
+      gh.treeLoaded = true;
+      gh.remoteTreeShas.set('s/payload/chats/conversations/x.db.agychunk.000', 'sha-c0');
+      gh.remoteTreeShas.set('s/payload/chats/conversations/x.db.agychunk.001', 'sha-c1');
+      const seenTotals = [];
+      const dl = await gh.downloadFile('chats/conversations/x.db', {
+        key: 'chats/conversations/x.db',
+        size: mixedRaw.length,
+        wireSize: mixedGz.length,
+        encoding: 'gzip',
+        chunks: 2
+      }, fp => seenTotals.push(fp.total));
+      assert.ok(dl.equals(mixedRaw));
+      assert.ok(seenTotals.length > 0 && seenTotals.every(t => t <= mixedGz.length + 1024),
+        `Progress total must reflect compressed wireSize (${mixedGz.length}), NOT uncompressed ${mixedRaw.length}; got ${seenTotals}`);
+    } finally {
+      global.fetch = origFetch;
+      try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+    }
+  });
+
   console.log(`\nResults: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

@@ -656,15 +656,18 @@ public final class GitRepoSyncHelper {
 
             result.put("message", project.name + ": " + sumTxt);
         } catch (Exception e) {
-            String err = (cancelFlag != null && cancelFlag.get())
+            boolean wasCancelled = (cancelFlag != null && cancelFlag.get());
+            String err = wasCancelled
                     ? "Sync cancelled by user"
                     : (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
-            projectState.lastError = err;
+            if (!wasCancelled) {
+                projectState.lastError = err;
+            }
             try {
                 result.put("ok", false);
                 result.put("error", err);
-                result.put("cancelled", cancelFlag != null && cancelFlag.get());
-                result.put("message", project.name + " failed: " + err);
+                result.put("cancelled", wasCancelled);
+                result.put("message", wasCancelled ? (project.name + " cancelled") : (project.name + " failed: " + err));
             } catch (Exception ignored) {
             }
         }

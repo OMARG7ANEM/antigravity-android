@@ -211,6 +211,9 @@ public final class GitHubSyncProvider implements SyncProvider {
                     throw new IOException("Sync interrupted", ie);
                 }
             } catch (IOException io) {
+                if (cancelFlag != null && cancelFlag.get()) {
+                    throw new IOException("Sync cancelled by user", io);
+                }
                 lastEx = io;
                 if (attempt == 3) throw io;
                 try {
@@ -266,25 +269,36 @@ public final class GitHubSyncProvider implements SyncProvider {
         byte[] raw;
         if (numChunks > 1) {
             ByteArrayOutputStream assembled = new ByteArrayOutputStream(numChunks * CHUNK_SIZE_BYTES);
-            final long estTotal = Math.max((long) numChunks * CHUNK_SIZE_BYTES, entry.size);
+            boolean isGz = entry != null && "gzip".equalsIgnoreCase(entry.encoding);
+            long declaredWire = entry != null ? entry.wireSize : 0L;
+            // Report actual compressed wire transfer size instead of uncompressed DB size!
+            final long estTotal = declaredWire > 0L
+                    ? declaredWire
+                    : (isGz
+                        ? Math.max(1L, (long) (numChunks - 1) * CHUNK_SIZE_BYTES + (CHUNK_SIZE_BYTES / 2L))
+                        : Math.max((long) numChunks * CHUNK_SIZE_BYTES, entry != null ? entry.size : 0L));
             final long[] completedBytes = new long[]{0L};
             for (int c = 0; c < numChunks; c++) {
-                final int chunkIdx = c;
-                final int totalChunks = numChunks;
+                if (cancelFlag != null && cancelFlag.get()) {
+                    throw new IOException("Sync cancelled by user");
+                }
                 String rp = repoFilePath(SyncManifest.PAYLOAD_PREFIX + key + chunkSuffix(c));
                 byte[] part = downloadSingleRepoPath(rp, key + " [part " + (c + 1) + "/" + numChunks + "]",
                         listener == null ? null : new SyncHttp.TransferListener() {
                             @Override
                             public void onBytes(long loaded, long total) {
                                 long approx = (long) (loaded * 0.74);
-                                long curLoaded = Math.min(estTotal, completedBytes[0] + approx);
-                                listener.onBytes(curLoaded, estTotal);
+                                long curTotal = Math.max(estTotal, completedBytes[0] + approx);
+                                long curLoaded = Math.min(curTotal, completedBytes[0] + approx);
+                                listener.onBytes(curLoaded, curTotal);
                             }
                         });
                 assembled.write(part);
                 completedBytes[0] += part.length;
                 if (listener != null) {
-                    listener.onBytes(completedBytes[0], Math.max(completedBytes[0], estTotal));
+                    boolean isFinal = (c == numChunks - 1);
+                    long curTotal = isFinal ? completedBytes[0] : Math.max(completedBytes[0], estTotal);
+                    listener.onBytes(completedBytes[0], curTotal);
                 }
             }
             raw = assembled.toByteArray();
@@ -337,6 +351,7 @@ public final class GitHubSyncProvider implements SyncProvider {
                 if (me != null) {
                     me.encoding = enc;
                     me.chunks = chunks > 1 ? chunks : 0;
+                    me.wireSize = (!enc.isEmpty() || chunks > 1) ? wire.length : 0L;
                 } else if (SyncPathRules.isChatDeltaKey(up.getKey())) {
                     String parentConvKey = SyncPathRules.convKeyFromDeltaKey(up.getKey());
                     SyncManifest.Entry parentEntry = !parentConvKey.isEmpty() ? newManifest.entries.get(parentConvKey) : null;

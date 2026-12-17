@@ -362,7 +362,9 @@ async function ghApi(owner, repo, token, method, suffix, jsonBody, retries = 3, 
   const acceptHeader = (opts && opts.accept) || (expectRaw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json');
   const bodyBuf = jsonBody !== undefined ? Buffer.from(JSON.stringify(jsonBody), 'utf8') : null;
   const isMockFetch = global.fetch !== ORIGINAL_FETCH;
-  const useStreaming = Boolean(!isMockFetch && (expectRaw || (opts && (opts.onDownloadBytes || opts.onUploadBytes)) || (bodyBuf && bodyBuf.length >= 64 * 1024)));
+  // Always use direct node:https with Connection: close (agent: false) for real GitHub calls
+  // so Node undici keep-alive pools never throw bare "TypeError: fetch failed" on closed sockets.
+  const useStreaming = !isMockFetch;
 
   let lastResp = null;
   let lastErr = null;
@@ -431,8 +433,12 @@ async function ghApi(owner, repo, token, method, suffix, jsonBody, retries = 3, 
       if (abortSignal && abortSignal.aborted) {
         throw new Error('Sync cancelled by user');
       }
-      lastErr = e;
-      if (attempt === retries) throw e;
+      const causeMsg = e && e.cause && (e.cause.code || e.cause.message)
+        ? ` (${e.cause.code || e.cause.message})` : '';
+      const wrapped = causeMsg && e && e.message && !e.message.includes(causeMsg.trim())
+        ? new Error(`${e.message}${causeMsg}`) : e;
+      lastErr = wrapped;
+      if (attempt === retries) throw wrapped;
       await sleep(1500 * (attempt + 1), abortSignal);
     } finally {
       if (timer) clearTimeout(timer);

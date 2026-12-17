@@ -136,6 +136,7 @@ public final class SyncManager {
     private volatile Thread lanNotifyThread;
     private volatile int watchBusyRetries = 0;
     private volatile long lastSyncFinishMs = 0L;
+    private volatile long watchIgnoreUntilMs = 0L;
     private volatile EventListener listener;
 
     private volatile String currentPhase = "idle";
@@ -300,6 +301,19 @@ public final class SyncManager {
         rescheduleWatchSync();
     }
 
+    /** Returns true if a sync already completed within the last `windowMs` (prevents redundant JobScheduler startup bursts). */
+    public boolean isRecentlySynced(long windowMs) {
+        if (running.get()) return true;
+        long now = System.currentTimeMillis();
+        if (lastSyncFinishMs > 0L && (now - lastSyncFinishMs) < windowMs) return true;
+        try {
+            SyncManifest.LocalState st = SyncManifest.LocalState.load(stateFile);
+            if (st.lastSyncAt > 0L && (now - st.lastSyncAt) < windowMs) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     /** Shared background auto-sync entrypoint invoked by both in-process timer and Android JobScheduler. */
     public void runBackgroundAutoSyncBlocking() {
         try {
@@ -403,6 +417,8 @@ public final class SyncManager {
         final File convDir = new File(runtimePaths.getAppDataDir(), "conversations");
         if (!convDir.isDirectory()) return;
         final long debounceMs = Math.max(5L, cfg.watchDebounceSeconds) * 1000L;
+        // Ignore Antigravity Core's own boot/reload -wal touches for 20s so reopening/reloading never triggers a bogus sync
+        watchIgnoreUntilMs = System.currentTimeMillis() + 20_000L;
         try {
             final int mask = FileObserver.MODIFY | FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO | FileObserver.CREATE;
             FileObserver obs = new FileObserver(convDir.getAbsolutePath(), mask) {
@@ -410,7 +426,8 @@ public final class SyncManager {
                 public void onEvent(int event, String path) {
                     if (path == null || path.endsWith(".agysync-tmp") || path.endsWith("-shm")) return;
                     if (!path.endsWith(".db") && !path.endsWith(".db-wal") && !path.endsWith(".pb")) return;
-                    if (running.get() || (System.currentTimeMillis() - lastSyncFinishMs) < 4000L) return;
+                    long now = System.currentTimeMillis();
+                    if (running.get() || now < watchIgnoreUntilMs || (now - lastSyncFinishMs) < 15_000L) return;
                     scheduleWatchTrigger(convDir, debounceMs);
                 }
             };
@@ -846,8 +863,7 @@ public final class SyncManager {
         worker.execute(new Runnable() {
             @Override
             public void run() {
-                JSONObject res = runSyncInternal(direction, false, false, true, projectFilter);
-                emitEvent("sync_complete", res);
+                runSyncInternal(direction, false, false, true, projectFilter);
             }
         });
     }
@@ -1388,11 +1404,20 @@ public final class SyncManager {
             }
         } catch (Exception e) {
             Log.e(TAG, "Sync failed", e);
-            String errMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            state.lastError = errMsg;
-            state.save(stateFile);
+            boolean wasCancelled = cancelRequested.get()
+                    || (e.getMessage() != null && e.getMessage().toLowerCase(Locale.US).contains("cancelled"));
+            String errMsg = wasCancelled ? "Sync cancelled by user"
+                    : (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+            if (!dryRun) {
+                state.lastError = wasCancelled ? "" : errMsg;
+                state.save(stateFile);
+            }
             putError(res, errMsg);
-            appendLog("[ERR] " + errMsg);
+            try {
+                if (wasCancelled) res.put("cancelled", true);
+            } catch (Exception ignored) {
+            }
+            appendLog((wasCancelled ? "[WARN] " : "[ERR] ") + errMsg);
         } finally {
             currentPhase = "idle";
             progressCurrent = 0;
@@ -1401,6 +1426,9 @@ public final class SyncManager {
             cancelRequested.set(false);
             lastSyncFinishMs = System.currentTimeMillis();
             running.set(false);
+            if (!dryRun) {
+                emitEvent("sync_complete", res);
+            }
         }
         return res;
     }
@@ -2133,13 +2161,21 @@ public final class SyncManager {
                         curStep, totSteps, "Pulling", interactive, isAuto, normDir,
                         localItems, localBaseOverrides, effectivePushKeys, verifiedAgainstRemoteKeys,
                         mergeCommonPrefixByKey, remoteRowIndexByKey, batchChoice);
-                if (cfRes.chatsChanged) chatsChanged = true;
+                if (cfRes.chatsChanged) {
+                    chatsChanged = true;
+                    // Checkpoint pulled chat baseline immediately so it is never re-downloaded if a later item cancels/fails
+                    SyncManifest.Entry ov = localBaseOverrides.get(key);
+                    if (ov != null && !ov.deleted) {
+                        state.baseEntries.put(key, ov.copy());
+                        state.save(stateFile);
+                    }
+                }
                 actualMergedCount += cfRes.mergedDelta;
                 actualPulledCount += cfRes.pulledDelta;
                 continue;
             }
 
-            final long estSize = remoteEntry != null ? remoteEntry.size : 0L;
+            final long estSize = effectiveWireSize(remoteEntry);
             emitFileProgress("Pulling " + key, curStep, totSteps, "pull", key, 0L, estSize, 0);
             byte[] remoteBytes = downloadWithProgress(provider, key, remoteEntry, curStep, totSteps, "Pulling " + key);
             emitFileProgress("Pulled " + key, curStep, totSteps, "pull", key, remoteBytes.length, remoteBytes.length, 100);
@@ -2199,13 +2235,20 @@ public final class SyncManager {
                         curStep, totSteps, "Merging", interactive, isAuto, normDir,
                         localItems, localBaseOverrides, effectivePushKeys, verifiedAgainstRemoteKeys,
                         mergeCommonPrefixByKey, remoteRowIndexByKey, batchChoice);
-                if (cfRes.chatsChanged) chatsChanged = true;
+                if (cfRes.chatsChanged) {
+                    chatsChanged = true;
+                    SyncManifest.Entry ov = localBaseOverrides.get(key);
+                    if (ov != null && !ov.deleted) {
+                        state.baseEntries.put(key, ov.copy());
+                        state.save(stateFile);
+                    }
+                }
                 actualMergedCount += cfRes.mergedDelta;
                 actualPulledCount += cfRes.pulledDelta;
                 continue;
             }
 
-            final long estSize = remoteEntry != null ? remoteEntry.size : 0L;
+            final long estSize = effectiveWireSize(remoteEntry);
             emitFileProgress("Pulling to merge " + key, curStep, totSteps, "pull", key, 0L, estSize, 0);
             byte[] remoteBytes = downloadWithProgress(provider, key, remoteEntry, curStep, totSteps, "Pulling to merge " + key);
             emitFileProgress("Merging " + key, curStep, totSteps, "pull", key, remoteBytes.length, remoteBytes.length, 100);
@@ -2596,7 +2639,7 @@ public final class SyncManager {
         }
 
         // Fallback / Fresh Device Path: download full base .db + apply all deltas
-        long estSize = remoteEntry != null ? remoteEntry.size : 0L;
+        long estSize = effectiveWireSize(remoteEntry);
         emitFileProgress(labelPrefix + " " + key, curStep, totSteps, "pull", key, 0L, estSize, 0);
         byte[] baseBytes = downloadWithProgress(provider, key, remoteEntry, curStep, totSteps, labelPrefix + " " + key);
         long transferBytes = baseBytes.length;
@@ -2718,6 +2761,15 @@ public final class SyncManager {
             return new FileSyncProvider(dir);
         }
         return new GitHubSyncProvider(cfg);
+    }
+
+    private static long effectiveWireSize(SyncManifest.Entry e) {
+        if (e == null) return 0L;
+        if (e.wireSize > 0L) return e.wireSize;
+        if ("gzip".equalsIgnoreCase(e.encoding) && e.chunks > 1) {
+            return Math.max(1L, (long) (e.chunks - 1) * 512L * 1024L + 256L * 1024L);
+        }
+        return Math.max(0L, e.size);
     }
 
     private static Map<String, SyncManifest.Entry> toEntryMap(Map<String, LocalSyncScanner.LocalItem> items) {

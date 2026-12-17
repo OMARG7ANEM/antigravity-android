@@ -87,9 +87,9 @@ function ensureSyncStyles() {
     '@keyframes agsToastIn { from { opacity: 0; transform: translateY(24px) scale(0.96); } to { opacity: 1; transform: translateY(0) scale(1); } }',
     '@keyframes agsShimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }',
 
-    /* Floating Glass Sync FAB */
+    /* Floating Glass Sync FAB (positioned cleanly above chat input bar) */
     '#ag-sync-fab {',
-    '  position: fixed; right: 12px; bottom: 72px; z-index: 2147483000;',
+    '  position: fixed; right: 14px; bottom: 118px; z-index: 2147483000;',
     '  display: inline-flex; align-items: center; gap: 7px;',
     '  height: 40px; padding: 0 15px; border-radius: 999px;',
     '  background: var(--ags-surface); color: var(--ags-text);',
@@ -351,9 +351,9 @@ function ensureSyncStyles() {
     '.ags-dialog-body { padding: 15px 17px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 16px; }',
     '.ags-dialog-foot { padding: 11px 17px; border-top: 1px solid var(--ags-outline); background: var(--ags-tonal); display: flex; justify-content: flex-end; gap: 8px; }',
 
-    /* Floating Glass Bottom Progress Toast */
+    /* Floating Glass Bottom Progress Toast (clears chat typing box & modal nav bar) */
     '#ags-banner {',
-    '  position: fixed; left: 12px; right: 12px; bottom: 14px; z-index: 2147483650;',
+    '  position: fixed; left: 12px; right: 12px; bottom: 124px; z-index: 2147483650;',
     '  max-width: 650px; margin: 0 auto;',
     '  padding: 11px 13px; border-radius: 18px; font-size: 12px;',
     '  background: var(--ags-surface); color: var(--ags-text); border: 1px solid var(--ags-outline-strong);',
@@ -361,7 +361,7 @@ function ensureSyncStyles() {
     '  box-shadow: var(--ags-specular), var(--ags-shadow); display: none; flex-direction: column; gap: 8px;',
     '  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;',
     '}',
-    '#ags-banner.modal-open { bottom: 80px; }',
+    '#ags-banner.modal-open { bottom: 94px; }',
     '#ags-banner.show { display: flex; animation: agsToastIn 0.28s var(--ags-spring) both; }',
     '#ags-banner.ok { border-color: rgba(52,211,153,0.58); }',
     '#ags-banner.err { border-color: rgba(248,113,113,0.62); }',
@@ -600,6 +600,50 @@ var state = {
 };
 
 var els = {};
+var busyWatchdog = null;
+
+function stopBusyWatchdog() {
+  if (busyWatchdog) {
+    window.clearInterval(busyWatchdog);
+    busyWatchdog = null;
+  }
+}
+
+function reconcileIdleBanner(stRes) {
+  if (!stRes || !stRes.ok || stRes.running) return;
+  if (els.banner && els.banner.classList.contains('show') && els.banner.classList.contains('info')) {
+    if (stRes.lastError) {
+      setBanner('err', esc(stRes.lastSummary || stRes.lastError));
+    } else if (stRes.lastSummary) {
+      setBanner('ok', '✓ ' + esc(stRes.lastSummary));
+    } else {
+      setBanner('', '');
+    }
+  }
+}
+
+function startBusyWatchdog() {
+  if (busyWatchdog) return;
+  busyWatchdog = window.setInterval(function () {
+    if (!state.busy) {
+      stopBusyWatchdog();
+      return;
+    }
+    try {
+      var st = SyncApi.getStatus();
+      if (st && st.ok && !st.running) {
+        stopBusyWatchdog();
+        state.status = st;
+        if (Array.isArray(st.logs)) state.logLines = st.logs.slice();
+        setBusy(false);
+        if (state.config) populateForm(state.config, st);
+        renderLogs();
+        reconcileIdleBanner(st);
+        refreshHealthAndBackups();
+      }
+    } catch (e) {}
+  }, 2500);
+}
 
 function esc(s) {
   return String(s == null ? '' : s)
@@ -767,6 +811,8 @@ function updateBadges() {
 
 function setBusy(busy) {
   state.busy = !!busy;
+  if (state.busy) startBusyWatchdog();
+  else stopBusyWatchdog();
   updateFabState();
   if (els.modal) els.modal.classList.toggle('is-syncing', state.busy);
   if (els.toastStopBtn) {
@@ -781,8 +827,15 @@ function setBusy(busy) {
       btns[i].disabled = state.busy;
     }
   }
-  if (!state.busy && els.txPhase) {
-    els.txPhase.textContent = (state.status && state.status.lastError) ? 'Completed with issues' : 'Idle — Ready to sync';
+  if (!state.busy) {
+    if (els.toastProgWrap) els.toastProgWrap.style.display = 'none';
+    if (els.txProgWrap) els.txProgWrap.style.display = 'none';
+    setFileProgress(null);
+    if (els.txPhase) {
+      els.txPhase.textContent = (state.status && state.status.lastError)
+        ? 'Completed with issues'
+        : ((state.status && state.status.lastSyncAt) ? 'Sync complete — Ready' : 'Idle — Ready to sync');
+    }
   }
   updateBadges();
 }
@@ -960,11 +1013,15 @@ function classifyLog(line) {
   var time = m ? m[1] : '';
   var body = m ? m[2] : String(line || '');
   if (body.indexOf('[ERR]') !== -1 || /failed|error/i.test(body)) return { time: time, body: body, kind: 'err', pill: 'ERROR', cls: 'ags-pill err' };
-  if (body.indexOf('↑') !== -1 || /uploaded|pushed/i.test(body)) return { time: time, body: body, kind: 'upload', pill: 'UPLOAD', cls: 'ags-pill ok' };
-  if (body.indexOf('↓') !== -1 || /pulled|downloaded/i.test(body)) return { time: time, body: body, kind: 'pull', pill: 'PULL', cls: 'ags-pill info' };
-  if (/merged/i.test(body)) return { time: time, body: body, kind: 'merge', pill: 'MERGED', cls: 'ags-pill info' };
-  if (body.indexOf('[OK]') !== -1) return { time: time, body: body, kind: 'ok', pill: 'OK', cls: 'ags-pill ok' };
   if (body.indexOf('[WARN]') !== -1) return { time: time, body: body, kind: 'warn', pill: 'WARN', cls: 'ags-pill warn' };
+  if (body.indexOf('[OK]') !== -1) {
+    var isSummary = /Synced:|Preview:/i.test(body);
+    return { time: time, body: body, kind: 'ok', pill: isSummary ? 'DONE' : 'OK', cls: 'ags-pill ok' };
+  }
+  if (body.indexOf('↑') !== -1 || /\b(uploaded|delta)\b/i.test(body)) return { time: time, body: body, kind: 'upload', pill: 'UPLOAD', cls: 'ags-pill ok' };
+  if (body.indexOf('↓') !== -1 || /\b(pulled|downloaded)\b/i.test(body)) return { time: time, body: body, kind: 'pull', pill: 'PULL', cls: 'ags-pill info' };
+  if (/merged|\[Merge\]/i.test(body)) return { time: time, body: body, kind: 'merge', pill: 'MERGED', cls: 'ags-pill info' };
+  if (body.indexOf('[Skip]') !== -1) return { time: time, body: body, kind: 'info', pill: 'SKIP', cls: 'ags-pill' };
   return { time: time, body: body, kind: 'info', pill: 'INFO', cls: 'ags-pill' };
 }
 
@@ -1179,6 +1236,9 @@ function refreshFromNative() {
   if (cfgRes && cfgRes.ok && cfgRes.config) {
     populateForm(cfgRes.config, stRes && stRes.ok ? stRes : null);
     setBusy(stRes && stRes.running);
+    if (stRes && stRes.ok && !stRes.running) {
+      reconcileIdleBanner(stRes);
+    }
     if (stRes && stRes.pendingConflict) {
       openConflictModal(stRes.pendingConflict);
     }
@@ -1203,9 +1263,14 @@ function renderHealth() {
   if (els.hlStatDeltas) els.hlStatDeltas.textContent = s.totalDeltaCount ? (s.totalDeltaCount + ' (' + fmtBytes(s.totalDeltaBytes) + ')') : '0 (Clean)';
   if (els.hlStatBackups) els.hlStatBackups.textContent = (s.backupCount || 0) + ' (' + fmtBytes(s.backupBytes || 0) + ')';
   if (els.hlHeadline) {
-    els.hlHeadline.textContent = s.totalDeltaCount > 0
-      ? (s.totalDeltaCount + ' delta packet(s) ready to compact')
-      : ('Healthy — ' + (s.chatCount || 0) + ' chats tracked');
+    var needsCompact = (s.totalDeltaCount >= 5 || s.totalDeltaBytes >= 4 * 1024 * 1024);
+    if (needsCompact) {
+      els.hlHeadline.textContent = s.totalDeltaCount + ' delta packet(s) (' + fmtBytes(s.totalDeltaBytes) + ') — compaction recommended';
+    } else if (s.totalDeltaCount > 0) {
+      els.hlHeadline.textContent = 'Healthy — ' + (s.chatCount || 0) + ' chats (' + s.totalDeltaCount + ' small delta, no compaction needed)';
+    } else {
+      els.hlHeadline.textContent = 'Healthy — ' + (s.chatCount || 0) + ' chats tracked';
+    }
   }
   if (els.badgeHealth) {
     var cnt = (s.totalDeltaCount || 0) + (s.backupCount || 0);
@@ -1535,7 +1600,11 @@ function handleNativeEvent(ev) {
   var d = ev.data || {};
   if (ev.type === 'progress') {
     var pct = d.total > 0 ? Math.round((d.current / d.total) * 100) : 15;
-    setBusy(!!d.running);
+    if (d.running === false) {
+      setBusy(false);
+      return;
+    }
+    setBusy(true);
     setBanner('info', esc(d.phase || 'Syncing...') + (d.total > 0 ? (' (' + d.current + '/' + d.total + ')') : ''), pct, d.file || null);
     return;
   }
@@ -1651,7 +1720,7 @@ function handleNativeEvent(ev) {
       var extra = d.chatsChanged
         ? (autoRef ? ' — <strong>New chats pulled!</strong> Refreshing UI...' : ' — <strong>New chats pulled!</strong> Tap <em>Refresh</em>.')
         : '';
-      setBanner('ok', esc(d.message || 'Completed') + extra);
+      setBanner('ok', '✓ ' + esc(d.message || 'Sync complete') + extra);
       if (d.chatsChanged && els.softRefreshBtn) els.softRefreshBtn.style.display = 'inline-flex';
       if (d.chatsChanged && els.reloadBtn) els.reloadBtn.style.display = 'inline-flex';
       if (d.chatsChanged && els.toastSoftRefreshBtn) els.toastSoftRefreshBtn.style.display = 'inline-flex';
@@ -2349,6 +2418,13 @@ function ensureSyncDom() {
   });
   backdrop.querySelector('#ags-hl-compact').addEventListener('click', function () {
     if (state.busy) return;
+    var s = state.health && state.health.summary;
+    if (!s || !s.totalDeltaCount) {
+      setBanner('ok', 'All chats are already compact (0 pending deltas).');
+      return;
+    }
+    var estMb = ((s.totalChatBytes || 0) * 0.25 / (1024 * 1024)).toFixed(1);
+    if (!window.confirm('Compact merges remote delta files into a fresh full snapshot on GitHub by uploading the full chat DB (~' + estMb + ' MB compressed) from this device.\n\nTip: Small delta chains (1–4 deltas) do NOT need compacting, and compacting is faster from PC.\n\nContinue compacting from Android?')) return;
     setBusy(true);
     setBanner('info', 'Compacting remote delta chains and pruning old blobs...');
     SyncApi.compactRemote('');
@@ -2368,6 +2444,13 @@ function ensureSyncDom() {
     }
     var cmpId = btn.getAttribute('data-ags-compact');
     if (cmpId && !state.busy) {
+      var chatItem = null;
+      var chatsArr = (state.health && state.health.chats) || [];
+      for (var ci = 0; ci < chatsArr.length; ci++) {
+        if (chatsArr[ci].convId === cmpId) { chatItem = chatsArr[ci]; break; }
+      }
+      var estUpload = chatItem ? fmtBytes(Math.round((chatItem.size || 0) * 0.24)) : 'the full chat DB';
+      if (!window.confirm('Compact replaces this chat\'s remote deltas with a fresh full base snapshot by uploading ~' + estUpload + ' from Android.\n\nOnly needed when a chat accumulates many deltas (5+). Tip: Compacting from PC is faster.\n\nContinue?')) return;
       setBusy(true);
       setBanner('info', 'Compacting chat ' + esc(cmpId.slice(0, 8)) + '...');
       SyncApi.compactRemote(cmpId);

@@ -1355,7 +1355,12 @@
       $('btn-cancel-sync').style.display = busy ? 'inline-flex' : 'none';
       $('tx-btn-stop').style.display = busy ? 'inline-flex' : 'none';
       if (!busy) {
-        $('tx-phase').textContent = (latestStatus && latestStatus.lastError) ? 'Completed with issues' : 'Idle — Ready to sync';
+        $('bt-prog-wrap').style.display = 'none';
+        $('tx-prog-wrap').style.display = 'none';
+        setFileProgress(null);
+        $('tx-phase').textContent = (latestStatus && latestStatus.lastError)
+          ? 'Completed with issues'
+          : ((latestStatus && latestStatus.lastSyncAt) ? 'Sync complete — Ready' : 'Idle — Ready to sync');
       }
       updateBadges();
     }
@@ -1620,11 +1625,15 @@
       const time = m ? m[1] : '';
       const body = m ? m[2] : String(line || '');
       if (body.includes('[ERR]') || /failed|error/i.test(body)) return { time, body, kind: 'err', pill: 'ERROR', pillCls: 'pill err' };
-      if (body.includes('↑') || /uploaded|pushed/i.test(body)) return { time, body, kind: 'upload', pill: 'UPLOAD', pillCls: 'pill ok' };
-      if (body.includes('↓') || /pulled|downloaded/i.test(body)) return { time, body, kind: 'pull', pill: 'PULL', pillCls: 'pill info' };
-      if (/merged/i.test(body)) return { time, body, kind: 'merge', pill: 'MERGED', pillCls: 'pill info' };
-      if (body.includes('[OK]')) return { time, body, kind: 'ok', pill: 'OK', pillCls: 'pill ok' };
       if (body.includes('[WARN]')) return { time, body, kind: 'warn', pill: 'WARN', pillCls: 'pill warn' };
+      if (body.includes('[OK]')) {
+        const isSummary = /Synced:|Preview:/i.test(body);
+        return { time, body, kind: 'ok', pill: isSummary ? 'DONE' : 'OK', pillCls: 'pill ok' };
+      }
+      if (body.includes('↑') || /\b(uploaded|delta)\b/i.test(body)) return { time, body, kind: 'upload', pill: 'UPLOAD', pillCls: 'pill ok' };
+      if (body.includes('↓') || /\b(pulled|downloaded)\b/i.test(body)) return { time, body, kind: 'pull', pill: 'PULL', pillCls: 'pill info' };
+      if (/merged|\[Merge\]/i.test(body)) return { time, body, kind: 'merge', pill: 'MERGED', pillCls: 'pill info' };
+      if (body.includes('[Skip]')) return { time, body, kind: 'info', pill: 'SKIP', pillCls: 'pill' };
       return { time, body, kind: 'info', pill: 'INFO', pillCls: 'pill' };
     }
 
@@ -1811,9 +1820,12 @@
       $('hl-stat-size').textContent = fmtBytes(s.totalChatBytes || 0);
       $('hl-stat-deltas').textContent = s.totalDeltaCount ? `${s.totalDeltaCount} (${fmtBytes(s.totalDeltaBytes)})` : '0 (Clean)';
       $('hl-stat-backups').textContent = `${s.backupCount || 0} (${fmtBytes(s.backupBytes || 0)})`;
-      $('hl-headline').textContent = s.totalDeltaCount > 0
-        ? `${s.totalDeltaCount} delta packet(s) ready to compact across your chats`
-        : `Healthy — ${s.chatCount || 0} chats tracked, 0 pending delta chains`;
+      const needsCompact = (s.totalDeltaCount >= 5 || s.totalDeltaBytes >= 4 * 1024 * 1024);
+      $('hl-headline').textContent = needsCompact
+        ? `${s.totalDeltaCount} delta packet(s) (${fmtBytes(s.totalDeltaBytes)}) — compaction recommended`
+        : (s.totalDeltaCount > 0
+            ? `Healthy — ${s.chatCount || 0} chats tracked (${s.totalDeltaCount} small delta, no compaction needed)`
+            : `Healthy — ${s.chatCount || 0} chats tracked, 0 pending delta chains`);
       const badge = $('badge-health');
       const count = (s.totalDeltaCount || 0) + (s.backupCount || 0);
       badge.textContent = String(count);
@@ -2293,6 +2305,12 @@
     $('hl-chat-search').addEventListener('input', e => { chatHealthSearch = e.target.value || ''; renderHealth(); });
     $('btn-hl-compact').addEventListener('click', async () => {
       if (busy) return;
+      const s = latestHealth && latestHealth.summary;
+      if (!s || !s.totalDeltaCount) {
+        setBanner('ok', 'All chats are already compact (0 pending deltas).');
+        return;
+      }
+      if (!confirm(`Compact flattens ${s.totalDeltaCount} remote delta file(s) into a fresh base snapshot on GitHub by uploading the full compressed chat DB(s). Small delta chains (1–4 deltas) don't need compacting.\n\nContinue?`)) return;
       setBusy(true);
       setBanner('info', 'Compacting remote delta chains and pruning old blobs...', 25);
       try {
@@ -2313,6 +2331,9 @@
         setBanner('info', excludedChatIds.includes(cid) ? `Excluded chat ${esc(cid.slice(0, 8))} from sync.` : `Included chat ${esc(cid.slice(0, 8))} in sync.`);
       } else if (btn.dataset.compactChat) {
         if (busy) return;
+        const chatItem = ((latestHealth && latestHealth.chats) || []).find(c => c.convId === btn.dataset.compactChat);
+        const estUp = chatItem ? fmtBytes(Math.round((chatItem.size || 0) * 0.24)) : 'the full chat DB';
+        if (!confirm(`Compact replaces this chat's remote deltas with a fresh full base snapshot by uploading ~${estUp} to GitHub.\n\nContinue?`)) return;
         setBusy(true);
         setBanner('info', `Compacting chat ${esc(btn.dataset.compactChat.slice(0, 8))}...`, 30);
         try {
@@ -2394,8 +2415,19 @@
       try {
         const ev = JSON.parse(e.data);
         if (ev.type === 'progress' && ev.data) {
+          if (!busy) setBusy(true);
           const pct = ev.data.total > 0 ? Math.round((ev.data.current / ev.data.total) * 100) : 20;
           setBanner('info', esc(ev.data.phase) + (ev.data.total > 0 ? ` (${ev.data.current}/${ev.data.total})` : ''), pct, ev.data.file || null);
+        } else if (ev.type === 'sync_complete' && ev.data) {
+          const d = ev.data;
+          setBusy(false);
+          if (d.cancelled) {
+            setBanner('info', 'Sync cancelled by user');
+          } else {
+            const msg = d.summary || d.error || (d.ok ? 'Sync complete' : 'Sync failed');
+            setBanner(d.ok ? 'ok' : 'err', (d.ok ? '✓ ' : '') + esc(msg));
+          }
+          loadAll();
         } else if (ev.type === 'log' && ev.data && ev.data.line) {
           logLines.push(ev.data.line);
           if (logLines.length > 250) logLines.shift();

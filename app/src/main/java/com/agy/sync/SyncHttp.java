@@ -93,11 +93,9 @@ final class SyncHttp {
             }
 
             conn.setRequestProperty("User-Agent", "Antigravity-Android-Sync/1.0");
-            // Always use a fresh TLS socket for write requests (POST/PUT/PATCH) so stale keep-alive
-            // connections never cause GitHub edge 401/503/Broken pipe failures.
-            if (body != null || "POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method) || "PATCH".equalsIgnoreCase(method)) {
-                conn.setRequestProperty("Connection", "close");
-            }
+            // Always use a fresh TLS socket (Connection: close) so Android's internal HttpURLConnection
+            // pool never reuses a half-closed GitHub Envoy socket and fails with "connection closed" / 401 / Broken pipe.
+            conn.setRequestProperty("Connection", "close");
             if (headers != null) {
                 for (Map.Entry<String, String> h : headers.entrySet()) {
                     conn.setRequestProperty(h.getKey(), h.getValue());

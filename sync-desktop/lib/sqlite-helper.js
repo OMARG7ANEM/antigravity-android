@@ -466,7 +466,8 @@ function encodeConversationDeltaPacketV2(metaFields, steps, genMetadata, executo
   const genTuples = (genMetadata || []).map(g => {
     const b = toNullableBuffer(g.data);
     const len = pushBlob(b);
-    return [Number(g.idx || 0), Number(g.size || (b ? b.length : 0)), len];
+    const sz = (g.size !== null && g.size !== undefined) ? Number(g.size) : 0;
+    return [Number(g.idx || 0), sz, len];
   });
 
   const encodeSimple = rows => (rows || []).map(r => [Number(r.idx || 0), pushBlob(r.data)]);
@@ -555,7 +556,8 @@ function decodeConversationDeltaPacket(inputBytes) {
         if (!Array.isArray(t) || t.length < 3) return null;
         const data = readBlob(t[2]);
         if (corrupt) return null;
-        genMetadata.push({ idx: Number(t[0] || 0), size: Number(t[1] || (data ? data.length : 0)), data });
+        const sz = (t[1] !== null && t[1] !== undefined) ? Number(t[1]) : 0;
+        genMetadata.push({ idx: Number(t[0] || 0), size: sz, data });
       }
     }
 
@@ -605,7 +607,8 @@ function decodeConversationDeltaPacket(inputBytes) {
   })) : [];
   const genMetadata = Array.isArray(delta.gen_metadata) ? delta.gen_metadata.map(g => {
     const data = b64ToBlob(g.data);
-    return { idx: Number(g.idx || 0), size: Number(g.size || (data ? data.length : 0)), data };
+    const sz = (g.size !== null && g.size !== undefined) ? Number(g.size) : 0;
+    return { idx: Number(g.idx || 0), size: sz, data };
   }) : [];
   const decodeV1Simple = arr => Array.isArray(arr) ? arr.map(r => ({ idx: Number(r.idx || 0), data: b64ToBlob(r.data) })) : [];
 
@@ -1172,7 +1175,8 @@ function applyConversationDeltas(baseDbBytes, deltaBytesList, tempRoot, opts = {
         if (upsertGen && Array.isArray(delta.gen_metadata)) {
           for (const g of delta.gen_metadata) {
             const buf = g.data;
-            upsertGen.run(Number(g.idx || 0), buf, Number(g.size || (buf ? buf.length : 0)));
+            const sz = (g.size !== null && g.size !== undefined) ? Number(g.size) : 0;
+            upsertGen.run(Number(g.idx || 0), buf, sz);
           }
         }
 

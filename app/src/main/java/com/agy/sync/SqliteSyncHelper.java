@@ -1414,7 +1414,7 @@ public final class SqliteSyncHelper {
                                 int idx = gc.isNull(0) ? 0 : gc.getInt(0);
                                 if (!changedGens.contains(idx)) continue;
                                 byte[] data = gc.isNull(2) ? null : gc.getBlob(2);
-                                int sz = gc.isNull(1) ? (data != null ? data.length : 0) : gc.getInt(1);
+                                int sz = gc.isNull(1) ? 0 : gc.getInt(1);
                                 genRows.add(new RawGenRow(idx, sz, data));
                             }
                         } finally {
@@ -1492,7 +1492,7 @@ public final class SqliteSyncHelper {
                         try {
                             while (gc.moveToNext()) {
                                 byte[] data = gc.isNull(2) ? null : gc.getBlob(2);
-                                int sz = gc.isNull(1) ? (data != null ? data.length : 0) : gc.getInt(1);
+                                int sz = gc.isNull(1) ? 0 : gc.getInt(1);
                                 genRows.add(new RawGenRow(gc.isNull(0) ? 0 : gc.getInt(0), sz, data));
                             }
                         } finally {
@@ -1755,7 +1755,7 @@ public final class SqliteSyncHelper {
                                 if (tables.contains("gen_metadata")) {
                                     ContentValues cv = new ContentValues();
                                     cv.put("idx", t.optInt(0, 0));
-                                    cv.put("size", t.optInt(1, data != null ? data.length : 0));
+                                    cv.put("size", t.isNull(1) ? 0 : t.optInt(1, 0));
                                     putBytesOrNull(cv, "data", data);
                                     db.insertWithOnConflict("gen_metadata", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
                                 }
@@ -1812,7 +1812,7 @@ public final class SqliteSyncHelper {
                                     byte[] data = optNullableB64(g, "data");
                                     ContentValues cv = new ContentValues();
                                     cv.put("idx", g.optInt("idx", 0));
-                                    cv.put("size", g.optInt("size", data != null ? data.length : 0));
+                                    cv.put("size", (g.has("size") && !g.isNull("size")) ? g.optInt("size", 0) : 0);
                                     putBytesOrNull(cv, "data", data);
                                     db.insertWithOnConflict("gen_metadata", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
                                 }

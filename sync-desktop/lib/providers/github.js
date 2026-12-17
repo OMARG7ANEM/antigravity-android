@@ -277,7 +277,9 @@ class GitHubProvider {
     let lastResp = null;
     let lastErr = null;
     const bodyBuf = jsonBody !== undefined ? Buffer.from(JSON.stringify(jsonBody), 'utf8') : null;
-    const useStreaming = Boolean(streamOpts && !this._isUsingMockFetch());
+    // Always use direct node:https with Connection: close (agent: false) for real GitHub calls
+    // so Node undici keep-alive pools never drop idle sockets with bare "fetch failed".
+    const useStreaming = !this._isUsingMockFetch();
 
     for (let attempt = 0; attempt <= retries; attempt++) {
       this._checkAborted();
@@ -297,8 +299,8 @@ class GitHubProvider {
             headers: this._headers(),
             bodyBuf,
             abortSignal: this.abortSignal,
-            onUploadBytes: streamOpts.onUploadBytes,
-            onDownloadBytes: streamOpts.onDownloadBytes
+            onUploadBytes: streamOpts && streamOpts.onUploadBytes,
+            onDownloadBytes: streamOpts && streamOpts.onDownloadBytes
           });
         } else {
           const headers = this._headers();
@@ -332,8 +334,12 @@ class GitHubProvider {
         if (this.abortSignal && this.abortSignal.aborted) {
           throw new Error('Sync cancelled by user');
         }
-        lastErr = e;
-        if (attempt === retries) throw e;
+        const causeMsg = e && e.cause && (e.cause.code || e.cause.message)
+          ? ` (${e.cause.code || e.cause.message})` : '';
+        const wrapped = causeMsg && e && e.message && !e.message.includes(causeMsg.trim())
+          ? new Error(`${e.message}${causeMsg}`) : e;
+        lastErr = wrapped;
+        if (attempt === retries) throw wrapped;
         await sleep(2000 * (attempt + 1), this.abortSignal);
       } finally {
         if (timer) clearTimeout(timer);
@@ -505,7 +511,14 @@ class GitHubProvider {
 
     if (numChunks > 1) {
       const parts = [];
-      const estTotal = Math.max(numChunks * CHUNK_SIZE_BYTES, Number((entry && entry.size) || 0));
+      const isGz = entry && entry.encoding === 'gzip';
+      const declaredWire = Number((entry && entry.wireSize) || 0);
+      // Estimate actual compressed transfer bytes — NEVER mix compressed wire chunks with uncompressed DB size!
+      const estTotal = declaredWire > 0
+        ? declaredWire
+        : (isGz
+            ? Math.max(1, (numChunks - 1) * CHUNK_SIZE_BYTES + Math.round(CHUNK_SIZE_BYTES * 0.5))
+            : Math.max(numChunks * CHUNK_SIZE_BYTES, Number((entry && entry.size) || 0)));
       let completedBytes = 0;
       for (let c = 0; c < numChunks; c++) {
         this._checkAborted();
@@ -514,23 +527,27 @@ class GitHubProvider {
         const chunkBytes = await this._downloadSingleRepoPath(rp, `${key} [${partLabel}]`,
           onFileProgress ? (loaded, total) => {
             const approxChunkRaw = Math.round(loaded * 0.74);
-            const curLoaded = Math.min(estTotal, completedBytes + approxChunkRaw);
+            const curTotal = Math.max(estTotal, completedBytes + approxChunkRaw);
+            const curLoaded = Math.min(curTotal, completedBytes + approxChunkRaw);
             const pct = Math.min(99, Math.round(((c + (total > 0 ? Math.min(1, loaded / total) : 0.5)) / numChunks) * 100));
-            onFileProgress({ direction: 'pull', name: key, loaded: curLoaded, total: estTotal, pct, partLabel });
+            onFileProgress({ direction: 'pull', name: key, loaded: curLoaded, total: curTotal, pct, partLabel });
           } : null);
         parts.push(chunkBytes);
         completedBytes += chunkBytes.length;
         if (onFileProgress) {
-          const pct = Math.min(100, Math.round(((c + 1) / numChunks) * 100));
-          onFileProgress({ direction: 'pull', name: key, loaded: completedBytes, total: Math.max(completedBytes, estTotal), pct, partLabel });
+          const isFinal = (c === numChunks - 1);
+          const curTotal = isFinal ? completedBytes : Math.max(completedBytes, estTotal);
+          const pct = isFinal ? 100 : Math.min(99, Math.round(((c + 1) / numChunks) * 100));
+          onFileProgress({ direction: 'pull', name: key, loaded: completedBytes, total: curTotal, pct, partLabel });
         }
       }
       raw = Buffer.concat(parts);
     } else {
       const repoPath = this._repoPath(PAYLOAD_PREFIX + key);
+      const declaredWire = Number((entry && entry.wireSize) || 0);
       const reportBytes = onFileProgress
         ? (loaded, total) => {
-            const estTotal = total || Math.round((entry && entry.size ? entry.size : 0) * 1.35);
+            const estTotal = total || (declaredWire > 0 ? Math.round(declaredWire * 1.35) : Math.round((entry && entry.size ? entry.size : 0) * 1.35));
             const pct = estTotal > 0 ? Math.min(100, Math.round((loaded / estTotal) * 100)) : 0;
             onFileProgress({ direction: 'pull', name: key, loaded, total: estTotal || loaded, pct });
           }
@@ -568,6 +585,8 @@ class GitHubProvider {
         else delete newManifest.entries[key].encoding;
         if (chunks > 1) newManifest.entries[key].chunks = chunks;
         else delete newManifest.entries[key].chunks;
+        if (encoding === 'gzip' || chunks > 1) newManifest.entries[key].wireSize = wireBuf.length;
+        else delete newManifest.entries[key].wireSize;
       } else if (isChatDeltaKey(key) && newManifest.entries) {
         const parentConvKey = convKeyFromDeltaKey(key);
         const parentEntry = parentConvKey && newManifest.entries[parentConvKey];

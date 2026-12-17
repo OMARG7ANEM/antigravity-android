@@ -119,6 +119,7 @@ public final class SyncManifest {
         public String contentHash; // optional canonical semantic hash (for SQLite chats, normalized text, JSON)
         public int stepCount;      // optional step/message count for conversation .db entries
         public int chunks;         // > 1 when split into 512 KB .agychunk.NNN blobs on GitHub
+        public long wireSize;      // actual compressed transfer size on wire (for accurate progress %)
         public int baseStepCount;  // stepCount of the base .db payload when deltas are present
         public int genCount;       // optional gen_metadata row count for fast delta extraction
         public int execCount;      // optional executor_metadata row count
@@ -165,6 +166,7 @@ public final class SyncManifest {
         public Entry copy() {
             Entry c = new Entry(key, sha256, size, mtimeMs, deleted, deviceId, category, project,
                     encoding, contentHash, stepCount, chunks);
+            c.wireSize = this.wireSize;
             c.baseStepCount = this.baseStepCount;
             c.genCount = this.genCount;
             c.execCount = this.execCount;
@@ -192,6 +194,7 @@ public final class SyncManifest {
                 if (contentHash != null && !contentHash.isEmpty()) o.put("contentHash", contentHash);
                 if (stepCount > 0) o.put("stepCount", stepCount);
                 if (chunks > 1) o.put("chunks", chunks);
+                if (wireSize > 0) o.put("wireSize", wireSize);
                 if (baseStepCount > 0) o.put("baseStepCount", baseStepCount);
                 if (genCount > 0) o.put("genCount", genCount);
                 if (execCount > 0) o.put("execCount", execCount);
@@ -225,6 +228,7 @@ public final class SyncManifest {
                     o.optInt("stepCount", 0),
                     o.optInt("chunks", 0)
             );
+            e.wireSize = o.optLong("wireSize", 0L);
             e.baseStepCount = o.optInt("baseStepCount", 0);
             e.genCount = o.optInt("genCount", 0);
             e.execCount = o.optInt("execCount", 0);

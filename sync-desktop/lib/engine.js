@@ -56,6 +56,16 @@ const DELTA_MAX_CHAIN_BYTES = 16 * 1024 * 1024;  // 16 MB cumulative chain cap
 const DELTA_MAX_PACKET_BYTES = 8 * 1024 * 1024;  // 8 MB single delta packet cap
 const DELTA_MAX_WIRE_RATIO = 0.70;               // Use delta whenever it saves >= 30% vs compressed full DB
 
+function effectiveWireSize(entry) {
+  if (!entry) return 0;
+  if (Number(entry.wireSize || 0) > 0) return Number(entry.wireSize);
+  const chunks = Number(entry.chunks || 0);
+  if (entry.encoding === 'gzip' && chunks > 1) {
+    return Math.max(1, (chunks - 1) * 512 * 1024 + 256 * 1024);
+  }
+  return Math.max(0, Number(entry.size || 0));
+}
+
 function cloneEntry(e) {
   if (!e) return null;
   const copy = { ...e };
@@ -1500,7 +1510,7 @@ class SyncEngine extends EventEmitter {
         continue;
       }
 
-      const estSize = remoteEntry ? Number(remoteEntry.size || 0) : 0;
+      const estSize = effectiveWireSize(remoteEntry);
       this._progress(`Pulling ${key}`, step, totalSteps, { direction: 'pull', name: key, loaded: 0, total: estSize, pct: 0 });
       const remoteBytes = await provider.downloadFile(key, remoteEntry, fp => {
         this._progress(`Pulling ${key}`, step, totalSteps, fp);
@@ -1564,7 +1574,7 @@ class SyncEngine extends EventEmitter {
         continue;
       }
 
-      const estSize = remoteEntry ? Number(remoteEntry.size || 0) : 0;
+      const estSize = effectiveWireSize(remoteEntry);
       this._progress(`Pulling to merge ${key}`, step, totalSteps, { direction: 'pull', name: key, loaded: 0, total: estSize, pct: 0 });
       const remoteBytes = await provider.downloadFile(key, remoteEntry, fp => {
         this._progress(`Pulling to merge ${key}`, step, totalSteps, fp);
@@ -1902,7 +1912,7 @@ class SyncEngine extends EventEmitter {
     }
 
     // Fallback / Fresh Device Path: download base .db + apply all deltas on top
-    const estSize = remoteEntry ? Number(remoteEntry.size || 0) : 0;
+    const estSize = effectiveWireSize(remoteEntry);
     this._progress(`${labelPrefix} ${key}`, step, totalSteps, { direction: 'pull', name: key, loaded: 0, total: estSize, pct: 0 });
     const baseBytes = await provider.downloadFile(key, remoteEntry, fp => {
       this._progress(`${labelPrefix} ${key}`, step, totalSteps, fp);

@@ -86,9 +86,9 @@ function ensureSyncStyles() {
     '@keyframes agsToastIn { from { opacity: 0; transform: translateY(24px) scale(0.96); } to { opacity: 1; transform: translateY(0) scale(1); } }',
     '@keyframes agsShimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }',
 
-    /* Floating Glass Sync FAB */
+    /* Floating Glass Sync FAB (positioned cleanly above chat input bar) */
     '#ag-sync-fab {',
-    '  position: fixed; right: 12px; bottom: 72px; z-index: 2147483000;',
+    '  position: fixed; right: 14px; bottom: 118px; z-index: 2147483000;',
     '  display: inline-flex; align-items: center; gap: 7px;',
     '  height: 40px; padding: 0 15px; border-radius: 999px;',
     '  background: var(--ags-surface); color: var(--ags-text);',
@@ -350,9 +350,9 @@ function ensureSyncStyles() {
     '.ags-dialog-body { padding: 15px 17px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 16px; }',
     '.ags-dialog-foot { padding: 11px 17px; border-top: 1px solid var(--ags-outline); background: var(--ags-tonal); display: flex; justify-content: flex-end; gap: 8px; }',
 
-    /* Floating Glass Bottom Progress Toast */
+    /* Floating Glass Bottom Progress Toast (clears chat typing box & modal nav bar) */
     '#ags-banner {',
-    '  position: fixed; left: 12px; right: 12px; bottom: 14px; z-index: 2147483650;',
+    '  position: fixed; left: 12px; right: 12px; bottom: 124px; z-index: 2147483650;',
     '  max-width: 650px; margin: 0 auto;',
     '  padding: 11px 13px; border-radius: 18px; font-size: 12px;',
     '  background: var(--ags-surface); color: var(--ags-text); border: 1px solid var(--ags-outline-strong);',
@@ -360,7 +360,7 @@ function ensureSyncStyles() {
     '  box-shadow: var(--ags-specular), var(--ags-shadow); display: none; flex-direction: column; gap: 8px;',
     '  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;',
     '}',
-    '#ags-banner.modal-open { bottom: 80px; }',
+    '#ags-banner.modal-open { bottom: 94px; }',
     '#ags-banner.show { display: flex; animation: agsToastIn 0.28s var(--ags-spring) both; }',
     '#ags-banner.ok { border-color: rgba(52,211,153,0.58); }',
     '#ags-banner.err { border-color: rgba(248,113,113,0.62); }',
