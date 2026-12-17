@@ -14,7 +14,13 @@ CLASS_LIST="$BUILD_DIR/class_files.txt"
 echo "[*] [04_dex] Running D8 dexer..."
 mkdir -p "$DEX_DIR" "$BUILD_DIR"
 
-find "$OBJ_DIR" -name '*.class' > "$CLASS_LIST"
+if command -v cygpath >/dev/null 2>&1; then
+    find "$OBJ_DIR" -name '*.class' | cygpath -m -f - > "$CLASS_LIST"
+    CLASS_LIST_JVM="$(cygpath -m "$CLASS_LIST")"
+else
+    find "$OBJ_DIR" -name '*.class' > "$CLASS_LIST"
+    CLASS_LIST_JVM="$CLASS_LIST"
+fi
 [ -s "$CLASS_LIST" ] || { echo "Error: no class files found under $OBJ_DIR" >&2; exit 1; }
 
 # D8 CLI does not accept raw directories directly (throws 'Unsupported source file type').
@@ -23,7 +29,7 @@ java -cp "$R8_JAR" com.android.tools.r8.D8 \
     --output "$DEX_DIR" \
     --lib "$ANDROID_JAR" \
     --min-api "$MIN_API" \
-    "@$CLASS_LIST"
+    "@$CLASS_LIST_JVM"
 
 [ -f "$DEX_DIR/classes.dex" ] || { echo "Error: D8 did not produce classes.dex" >&2; exit 1; }
 echo "[OK] [04_dex] Produced $(stat -c%s "$DEX_DIR/classes.dex") bytes classes.dex"

@@ -77,6 +77,9 @@ def patch_main(file_path):
         orig_theme
         + f',{react_id}.createElement({item_comp},{{label:"Desktop Mode",description:"Use desktop viewport and user agent for the workspace",'
         + f'rightElement:{react_id}.createElement({switch_comp},{{checked:isDesktop,onCheckedChange:onDesktopToggle}})}})'
+        + f',{react_id}.createElement({item_comp},{{label:"Cloud & File Sync",description:"Sync chats and project files between laptop and Android via GitHub, Google Drive, or .agysync.zip",'
+        + f'rightElement:{react_id}.createElement("button",{{type:"button",onClick:()=>{{try{{window.__agOpenSyncPanel&&window.__agOpenSyncPanel()}}catch(_){{}}}},'
+        + 'style:{padding:"6px 12px",borderRadius:"8px",border:"1px solid rgba(148,163,184,0.35)",background:"transparent",color:"inherit",fontSize:"12px",fontWeight:"600",cursor:"pointer"}},"Open Sync")})'
     )
 
     content = content.replace(orig_hook, injected_hook, 1)

@@ -1,0 +1,2217 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Antigravity Sync — Laptop ↔ Android</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-tonal: #192234;
+      --surface-high: #1e293b;
+      --outline: #293548;
+      --outline-strong: #3b4b64;
+      --text: #f1f5f9;
+      --text-dim: #94a3b8;
+      --primary: #93c5fd;
+      --primary-solid: #60a5fa;
+      --on-primary: #0b1a36;
+      --primary-container: rgba(37, 99, 235, 0.24);
+      --on-primary-container: #dbeafe;
+      --ok: #34d399;
+      --ok-container: rgba(5, 150, 105, 0.22);
+      --on-ok-container: #a7f3d0;
+      --warn: #fbbf24;
+      --warn-container: rgba(217, 119, 6, 0.22);
+      --err: #f87171;
+      --err-container: rgba(220, 38, 38, 0.22);
+      --on-err-container: #fecaca;
+      --shadow: 0 14px 38px rgba(0, 0, 0, 0.52);
+      --radius-lg: 20px;
+      --radius-md: 14px;
+      --radius-sm: 10px;
+      --nav-h: 70px;
+    }
+
+    html[data-theme="light"] {
+      --bg: #f4f7fb;
+      --surface: #ffffff;
+      --surface-tonal: #eef3fa;
+      --surface-high: #e4ecf7;
+      --outline: #d8e2ef;
+      --outline-strong: #b6c6dd;
+      --text: #0f172a;
+      --text-dim: #52627a;
+      --primary: #1d4ed8;
+      --primary-solid: #2563eb;
+      --on-primary: #ffffff;
+      --primary-container: #dbeafe;
+      --on-primary-container: #1e3a8a;
+      --ok: #059669;
+      --ok-container: #d1fae5;
+      --on-ok-container: #065f46;
+      --warn: #d97706;
+      --warn-container: #fef3c7;
+      --err: #dc2626;
+      --err-container: #fee2e2;
+      --on-err-container: #991b1b;
+      --shadow: 0 14px 34px rgba(15, 23, 42, 0.14);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Inter", sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+      min-height: 100vh;
+      padding-bottom: calc(var(--nav-h) + 96px);
+    }
+
+    .ico { width: 18px; height: 18px; flex-shrink: 0; display: inline-block; vertical-align: middle; }
+    .ico-sm { width: 15px; height: 15px; }
+    .ico-lg { width: 20px; height: 20px; }
+
+    /* Top App Bar (2-line Material 3 style) */
+    .topbar {
+      position: sticky; top: 0; z-index: 40;
+      background: var(--surface);
+      border-bottom: 1px solid var(--outline);
+      backdrop-filter: blur(12px);
+    }
+    .topbar-inner {
+      max-width: 880px; margin: 0 auto; padding: 12px 16px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .brand-icon {
+      width: 40px; height: 40px; border-radius: 13px; flex-shrink: 0;
+      background: var(--primary-container); color: var(--primary);
+      display: grid; place-items: center;
+    }
+    .brand-text { min-width: 0; }
+    .brand-title {
+      font-size: 18px; font-weight: 700; letter-spacing: -0.01em;
+      display: flex; align-items: center; gap: 8px;
+    }
+    .brand-sub {
+      font-size: 12px; color: var(--text-dim);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .topbar-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+    /* Main Container */
+    .shell {
+      max-width: 880px; margin: 0 auto; padding: 16px 16px 24px;
+      display: flex; flex-direction: column; gap: 14px;
+    }
+    .view-pane { display: none; flex-direction: column; gap: 14px; }
+    .view-pane.active { display: flex; }
+
+    /* Buttons & Chips */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+      border: 1px solid var(--outline); background: var(--surface-tonal); color: var(--text);
+      padding: 9px 15px; border-radius: 999px; font-size: 13px; font-weight: 600;
+      cursor: pointer; transition: background 0.14s, transform 0.1s, opacity 0.14s;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) { background: var(--surface-high); }
+    .btn:active:not(:disabled) { transform: scale(0.97); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--primary-solid); color: var(--on-primary); border-color: transparent;
+    }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.06); background: var(--primary-solid); }
+    .btn-tonal {
+      background: var(--primary-container); color: var(--on-primary-container); border-color: transparent;
+    }
+    .btn-tonal:hover:not(:disabled) { filter: brightness(1.06); background: var(--primary-container); }
+    .btn-danger {
+      background: var(--err-container); color: var(--on-err-container); border-color: transparent;
+    }
+    .btn-ghost { background: transparent; border-color: transparent; color: var(--text-dim); }
+    .btn-ghost:hover:not(:disabled) { background: var(--surface-tonal); color: var(--text); }
+    .btn-sm { padding: 6px 12px; font-size: 12px; }
+    .btn-icon {
+      width: 38px; height: 38px; padding: 0; border-radius: 999px;
+      background: var(--surface-tonal); border: 1px solid var(--outline); color: var(--text);
+      display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+    }
+    .btn-icon:hover { background: var(--surface-high); }
+
+    /* Pill Search Bar */
+    .search-box {
+      position: relative; display: flex; align-items: center;
+      background: var(--surface); border: 1.5px solid var(--outline);
+      border-radius: 999px; padding: 0 14px; transition: border-color 0.15s;
+    }
+    .search-box:focus-within { border-color: var(--primary); }
+    .search-box input {
+      border: none; background: transparent; color: var(--text);
+      padding: 11px 8px; width: 100%; font-size: 14px; outline: none;
+    }
+    .search-box .search-clear {
+      border: none; background: transparent; color: var(--text-dim);
+      cursor: pointer; font-size: 16px; padding: 4px 6px; display: none;
+    }
+    .search-box.has-val .search-clear { display: inline-flex; }
+
+    /* FlowRow of Chips */
+    .chip-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .chip-spacer { flex: 1; min-width: 8px; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 13px; border-radius: 10px; font-size: 12px; font-weight: 600;
+      border: 1px solid var(--outline); background: var(--surface); color: var(--text-dim);
+      cursor: pointer; transition: background 0.14s, border-color 0.14s, color 0.14s;
+    }
+    .chip:hover:not(:disabled) { background: var(--surface-tonal); color: var(--text); }
+    .chip.selected {
+      background: var(--primary-container); color: var(--on-primary-container);
+      border-color: transparent;
+    }
+    .chip-assist { color: var(--text); background: var(--surface-tonal); border-color: var(--outline); }
+    .chip-assist:hover:not(:disabled) { background: var(--surface-high); }
+
+    /* Tonal Cards */
+    .card {
+      background: var(--surface); border: 1px solid var(--outline);
+      border-radius: var(--radius-lg); padding: 15px 16px;
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .card-tonal { background: var(--surface-tonal); border-color: transparent; }
+
+    /* Collapsible Status Card */
+    .status-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer;
+      user-select: none;
+    }
+    .status-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .status-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--text-dim); flex-shrink: 0; }
+    .status-dot.ok { background: var(--ok); }
+    .status-dot.err { background: var(--err); }
+    .status-dot.run { background: var(--primary-solid); animation: pulse 1s infinite; }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.35} }
+    .status-title { font-size: 13px; font-weight: 700; }
+    .status-sub { font-size: 12px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .status-body { display: none; flex-direction: column; gap: 10px; padding-top: 8px; border-top: 1px solid var(--outline); }
+    .status-card.open .status-body { display: flex; }
+    .chev { transition: transform 0.18s ease; color: var(--text-dim); }
+    .open .chev { transform: rotate(180deg); }
+
+    /* Pills */
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      background: var(--surface-high); color: var(--text-dim);
+    }
+    .pill.ok { background: var(--ok-container); color: var(--on-ok-container); }
+    .pill.err { background: var(--err-container); color: var(--on-err-container); }
+    .pill.info { background: var(--primary-container); color: var(--on-primary-container); }
+    .pill.warn { background: var(--warn-container); color: var(--warn); }
+
+    /* Expandable Project Cards */
+    .proj-list { display: flex; flex-direction: column; gap: 10px; }
+    .proj-card {
+      background: var(--surface); border: 1px solid var(--outline);
+      border-radius: var(--radius-lg); overflow: hidden;
+      transition: border-color 0.15s;
+    }
+    .proj-card.has-err { border-color: rgba(248, 113, 113, 0.45); }
+    .proj-summary {
+      padding: 13px 15px; display: flex; align-items: center; gap: 12px; cursor: pointer;
+    }
+    .proj-summary:hover { background: rgba(148, 163, 184, 0.04); }
+    .proj-check { width: 18px; height: 18px; accent-color: var(--primary-solid); cursor: pointer; flex-shrink: 0; }
+    .proj-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+    .proj-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .proj-title { font-size: 15px; font-weight: 700; }
+    .proj-meta { font-size: 12px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .proj-quick { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .proj-err-bar {
+      margin: 0 15px 12px; padding: 8px 11px; border-radius: var(--radius-sm);
+      background: var(--err-container); color: var(--on-err-container); font-size: 12px;
+      word-break: break-word;
+    }
+    .proj-details {
+      display: none; padding: 0 15px 15px; flex-direction: column; gap: 10px;
+      border-top: 1px solid var(--outline); padding-top: 12px; background: var(--surface-tonal);
+    }
+    .proj-card.open .proj-details { display: flex; }
+
+    /* Form Controls */
+    .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+    .grid3 { display: grid; grid-template-columns: 1.6fr 0.9fr 0.9fr; gap: 8px; }
+    @media (max-width: 640px) { .grid3 { grid-template-columns: 1fr; } }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field label { font-size: 11px; font-weight: 700; color: var(--text-dim); letter-spacing: 0.02em; }
+    .input, select {
+      width: 100%; padding: 9px 11px; border-radius: var(--radius-sm);
+      border: 1px solid var(--outline); background: var(--bg); color: var(--text);
+      font-size: 13px; outline: none; transition: border-color 0.14s;
+    }
+    .input:focus, select:focus { border-color: var(--primary); }
+    .input-row { display: flex; gap: 8px; align-items: center; }
+    .input-row .input { flex: 1; }
+
+    /* Material 3 Toggle Switch */
+    .switch-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 6px 0; cursor: pointer;
+    }
+    .switch-copy strong { display: block; font-size: 13px; font-weight: 600; }
+    .switch-copy small { display: block; font-size: 12px; color: var(--text-dim); }
+    .m3-switch {
+      appearance: none; -webkit-appearance: none; width: 44px; height: 24px; border-radius: 999px;
+      background: var(--surface-high); border: 1.5px solid var(--outline-strong);
+      position: relative; cursor: pointer; flex-shrink: 0; transition: background 0.16s, border-color 0.16s;
+    }
+    .m3-switch::after {
+      content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px;
+      border-radius: 50%; background: var(--text-dim); transition: transform 0.16s, background 0.16s;
+    }
+    .m3-switch:checked { background: var(--primary-solid); border-color: var(--primary-solid); }
+    .m3-switch:checked::after { transform: translateX(20px); background: var(--on-primary); }
+
+    /* Linear Progress Indicator */
+    .m3-progress {
+      height: 6px; border-radius: 999px; background: var(--surface-high); overflow: hidden;
+    }
+    .m3-progress > div {
+      height: 100%; width: 0%; background: var(--primary-solid); border-radius: 999px;
+      transition: width 0.16s ease;
+    }
+    .m3-progress.ok > div { background: var(--ok); }
+
+    /* Transfers & Activity Items */
+    .transfer-list { display: flex; flex-direction: column; gap: 8px; }
+    .transfer-item {
+      display: flex; align-items: flex-start; gap: 10px;
+      padding: 10px 12px; border-radius: var(--radius-md);
+      background: var(--surface); border: 1px solid var(--outline);
+    }
+    .transfer-body { flex: 1; min-width: 0; }
+    .transfer-msg { font-size: 13px; word-break: break-word; }
+    .transfer-time { font-size: 11px; color: var(--text-dim); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .raw-log {
+      display: none; background: var(--bg); border: 1px solid var(--outline); border-radius: var(--radius-md);
+      padding: 10px 12px; max-height: 360px; overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+      color: var(--text-dim); white-space: pre-wrap; word-break: break-word;
+    }
+    .raw-log.open { display: block; }
+
+    /* Segmented Controls */
+    .segmented {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+      padding: 4px; border-radius: 999px; background: var(--surface-tonal); border: 1px solid var(--outline);
+    }
+    .seg-btn {
+      border: none; background: transparent; color: var(--text-dim); padding: 8px 10px;
+      border-radius: 999px; font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    .seg-btn.active { background: var(--primary-solid); color: var(--on-primary); }
+
+    /* Dropzone & Parent Folder Chips */
+    .dropzone {
+      border: 2px dashed var(--outline-strong); border-radius: var(--radius-md);
+      padding: 18px; text-align: center; color: var(--text-dim); cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .dropzone.over { border-color: var(--primary); background: var(--primary-container); color: var(--text); }
+    .folder-chip {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      background: var(--bg); border: 1px solid var(--outline); border-radius: var(--radius-sm);
+      padding: 7px 10px; font-size: 12px;
+    }
+
+    /* Bottom NavigationBar (Material 3) */
+    .bottom-nav {
+      position: fixed; left: 0; right: 0; bottom: 0; z-index: 50; height: var(--nav-h);
+      background: var(--surface); border-top: 1px solid var(--outline);
+      display: flex; justify-content: center;
+    }
+    .bottom-nav-inner {
+      width: 100%; max-width: 560px; display: grid; grid-template-columns: 1fr 1fr 1fr;
+    }
+    .nav-item {
+      border: none; background: transparent; color: var(--text-dim);
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+      cursor: pointer; font-size: 12px; font-weight: 600; padding: 6px 0;
+    }
+    .nav-pill {
+      position: relative; width: 60px; height: 30px; border-radius: 999px;
+      display: grid; place-items: center; transition: background 0.16s, color 0.16s;
+    }
+    .nav-item.active { color: var(--text); }
+    .nav-item.active .nav-pill { background: var(--primary-container); color: var(--primary); }
+    .nav-badge {
+      position: absolute; top: -3px; right: 4px; min-width: 18px; height: 18px; padding: 0 5px;
+      border-radius: 999px; background: var(--primary-solid); color: var(--on-primary);
+      font-size: 10px; font-weight: 800; display: inline-flex; align-items: center; justify-content: center;
+    }
+    .nav-badge.err { background: var(--err); color: #fff; }
+    .nav-badge.hidden { display: none; }
+
+    /* Floating Bottom Progress Toast (cleanly above Bottom NavigationBar) */
+    .toast {
+      position: fixed; left: 50%; bottom: calc(var(--nav-h) + 12px);
+      transform: translate(-50%, 140%); opacity: 0; pointer-events: none;
+      width: min(820px, calc(100vw - 24px)); z-index: 60;
+      background: var(--surface); border: 1px solid var(--outline-strong);
+      border-radius: var(--radius-md); box-shadow: var(--shadow);
+      padding: 11px 14px; display: flex; flex-direction: column; gap: 8px;
+      transition: transform 0.22s cubic-bezier(.22,.9,.3,1), opacity 0.18s ease;
+    }
+    .toast.show { transform: translate(-50%, 0); opacity: 1; pointer-events: auto; }
+    .toast.ok { border-color: var(--ok); }
+    .toast.err { border-color: var(--err); }
+    .toast.info { border-color: var(--primary-solid); }
+    .toast-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .toast-msg { font-size: 13px; flex: 1; min-width: 0; word-break: break-word; }
+    .toast.ok .toast-msg { color: var(--ok); }
+    .toast.err .toast-msg { color: var(--err); }
+    .toast-file {
+      display: none; flex-direction: column; gap: 5px;
+      background: var(--surface-tonal); border-radius: var(--radius-sm); padding: 7px 10px;
+    }
+    .toast-file.show { display: flex; }
+    .toast-file-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .toast-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+    .toast-file-stat { color: var(--text-dim); flex-shrink: 0; }
+    .toast-log {
+      display: none; background: var(--bg); border: 1px solid var(--outline); border-radius: var(--radius-sm);
+      padding: 8px 10px; max-height: 160px; overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+      color: var(--text-dim); white-space: pre-wrap; word-break: break-word;
+    }
+    .toast-log.open { display: block; }
+
+    /* Scrollable Material 3 Dialogs (Settings & Add Project) */
+    .dialog-backdrop {
+      position: fixed; inset: 0; z-index: 80;
+      background: rgba(2, 6, 23, 0.65); backdrop-filter: blur(4px);
+      display: none; align-items: center; justify-content: center; padding: 16px;
+    }
+    .dialog-backdrop.open { display: flex; }
+    .dialog {
+      width: 100%; max-width: 660px; max-height: 88vh;
+      background: var(--surface); border: 1px solid var(--outline);
+      border-radius: 24px; box-shadow: var(--shadow);
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .dialog-sm { max-width: 520px; }
+    .dialog-head {
+      padding: 16px 20px; border-bottom: 1px solid var(--outline);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .dialog-head h2 { margin: 0; font-size: 17px; font-weight: 700; }
+    .dialog-body {
+      padding: 18px 20px; overflow-y: auto; flex: 1;
+      display: flex; flex-direction: column; gap: 18px;
+    }
+    .dialog-foot {
+      padding: 12px 20px; border-top: 1px solid var(--outline); background: var(--surface-tonal);
+      display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+    }
+    .section-label {
+      font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em;
+      color: var(--primary); margin-bottom: 4px;
+    }
+    .empty-state {
+      text-align: center; padding: 28px 18px; color: var(--text-dim);
+      background: var(--surface); border: 1px dashed var(--outline-strong); border-radius: var(--radius-lg);
+    }
+    code { background: var(--surface-high); padding: 1px 5px; border-radius: 5px; font-size: 12px; }
+
+    /* Interactive Chat Conflict Resolver Dialog */
+    .dialog-lg { max-width: 780px; }
+    .cf-presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+    .cf-preset {
+      border: 1.5px solid var(--outline); background: var(--surface-tonal); color: var(--text);
+      border-radius: var(--radius-md); padding: 10px 12px; text-align: left; cursor: pointer;
+      display: flex; flex-direction: column; gap: 3px; transition: border-color 0.14s, background 0.14s;
+    }
+    .cf-preset:hover { background: var(--surface-high); }
+    .cf-preset.active { border-color: var(--primary-solid); background: var(--primary-container); color: var(--on-primary-container); }
+    .cf-preset strong { font-size: 12.5px; }
+    .cf-preset small { font-size: 11px; color: var(--text-dim); }
+    .cf-preset.active small { color: var(--on-primary-container); opacity: 0.85; }
+    .cf-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 680px) { .cf-cols { grid-template-columns: 1fr; } }
+    .cf-col {
+      background: var(--surface-tonal); border: 1px solid var(--outline); border-radius: var(--radius-md);
+      padding: 11px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .cf-col-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .cf-col-title { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+    .cf-msg-list { display: flex; flex-direction: column; gap: 7px; max-height: 290px; overflow-y: auto; padding-right: 2px; }
+    .cf-msg {
+      display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px;
+      border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--outline);
+      cursor: pointer; transition: border-color 0.14s, opacity 0.14s;
+    }
+    .cf-msg.unchecked { opacity: 0.52; }
+    .cf-msg input[type="checkbox"] { margin-top: 2px; width: 16px; height: 16px; accent-color: var(--primary-solid); flex-shrink: 0; }
+    .cf-msg-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+    .cf-msg-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--text-dim); }
+    .cf-msg-text { font-size: 12.5px; color: var(--text); word-break: break-word; line-height: 1.4; }
+    .cf-summary-box {
+      display: none; grid-template-columns: 1fr 1fr; gap: 10px;
+      background: var(--surface-tonal); border: 1px solid var(--outline); border-radius: var(--radius-md); padding: 12px;
+    }
+    @media (max-width: 680px) { .cf-summary-box { grid-template-columns: 1fr; } }
+    .cf-summary-card {
+      background: var(--surface); border: 1px solid var(--outline); border-radius: var(--radius-sm);
+      padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; font-size: 12px;
+    }
+    .cf-summary-card strong { font-size: 13px; }
+    .cf-apply-all {
+      display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-dim);
+      cursor: pointer; user-select: none; margin-right: auto;
+    }
+    .cf-apply-all input { width: 15px; height: 15px; accent-color: var(--primary-solid); }
+    .cf-apply-all.disabled { opacity: 0.45; pointer-events: none; }
+    /* Storage Health & Backups */
+    .stat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+    @media (max-width: 680px) { .stat-grid { grid-template-columns: 1fr 1fr; } }
+    .stat-tile {
+      background: var(--surface); border: 1px solid var(--outline); border-radius: var(--radius-md);
+      padding: 10px 12px; display: flex; flex-direction: column; gap: 2px;
+    }
+    .stat-tile small { font-size: 11px; color: var(--text-dim); font-weight: 600; }
+    .stat-tile strong { font-size: 15px; font-weight: 800; }
+    .item-list { display: flex; flex-direction: column; gap: 7px; max-height: 360px; overflow-y: auto; }
+    .item-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 9px 12px; border-radius: var(--radius-md); background: var(--surface); border: 1px solid var(--outline);
+    }
+    .item-row.muted { opacity: 0.62; }
+    .item-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+    .item-title { font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .item-sub { font-size: 11.5px; color: var(--text-dim); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .item-acts { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+  </style>
+</head>
+<body>
+  <!-- 2-Line Material 3 TopAppBar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg class="ico-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="17 1 21 5 17 9"></polyline>
+            <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+            <polyline points="7 23 3 19 7 15"></polyline>
+            <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">
+            <span>Antigravity Sync</span>
+            <span class="pill info" id="hdr-platform">Laptop</span>
+          </div>
+          <div class="brand-sub" id="hdr-sub">Loading status...</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button class="btn btn-primary" data-act="sync">
+          <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <polyline points="1 20 1 14 7 14"></polyline>
+            <path d="M3.5 9a9 9 0 0 1 14.8-3.4L23 10"></path>
+            <path d="M20.5 15a9 9 0 0 1-14.8 3.4L1 14"></path>
+          </svg>
+          <span>Sync All</span>
+        </button>
+        <button class="btn-icon" id="btn-open-settings" title="Settings" aria-label="Settings">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- TAB 1: PROJECTS -->
+    <section class="view-pane active" id="view-projects">
+      <!-- Rounded Outlined Search Bar -->
+      <div class="search-box" id="proj-search-box">
+        <svg class="ico-sm" style="color:var(--text-dim)" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <circle cx="11" cy="11" r="7"></circle>
+          <line x1="21" y1="21" x2="16.6" y2="16.6"></line>
+        </svg>
+        <input id="proj-search" type="text" placeholder="Search projects, folders, or repos..." autocomplete="off" />
+        <button class="search-clear" id="proj-search-clear" aria-label="Clear search">×</button>
+      </div>
+
+      <!-- FlowRow: FilterChips + AssistChips -->
+      <div class="chip-row">
+        <button class="chip selected" data-pfilter="all">All <span id="fc-all">0</span></button>
+        <button class="chip" data-pfilter="ok">Synced <span id="fc-ok">0</span></button>
+        <button class="chip" data-pfilter="err">Errors <span id="fc-err">0</span></button>
+        <span class="chip-spacer"></span>
+        <button class="chip chip-assist" data-act="discover">Discover</button>
+        <button class="chip chip-assist" id="btn-browse-parent">+ Parent Folder</button>
+        <button class="chip chip-assist" id="btn-open-add-proj">+ Add Project</button>
+      </div>
+
+      <!-- Collapsible Chats & Overview Status Card -->
+      <div class="card card-tonal status-card" id="status-card">
+        <div class="status-head" id="status-card-toggle">
+          <div class="status-main">
+            <span class="status-dot" id="status-dot"></span>
+            <div style="min-width:0">
+              <div class="status-title" id="status-title">Chats &amp; Global Sync Ready</div>
+              <div class="status-sub" id="status-sub">Tap to manage parent folders &amp; view chats store</div>
+            </div>
+          </div>
+          <svg class="ico chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <polyline points="6 9 12 15 18 9"></polyline>
+          </svg>
+        </div>
+        <div class="status-body">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+            <div style="font-size:12px;color:var(--text-dim)" id="chats-store-summary">Backend: GitHub</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm" data-act="test">Test Chats Store</button>
+              <button class="btn btn-sm btn-tonal" id="btn-status-settings">Configure Backend</button>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px">
+            <div class="section-label">Projects Parent Folders (Auto-Scan)</div>
+            <div id="parent-list" style="display:flex;flex-direction:column;gap:6px"></div>
+            <div class="input-row">
+              <input class="input" id="new-parent-path" placeholder="Paste parent folder path (e.g. D:\Projects)" />
+              <button class="btn btn-sm btn-tonal" id="btn-add-parent">+ Add</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Expandable Tonal Project Cards -->
+      <div class="proj-list" id="map-list"></div>
+    </section>
+
+    <!-- TAB 2: TRANSFERS & LOGS -->
+    <section class="view-pane" id="view-transfers">
+      <!-- Active Transfer Hero Card -->
+      <div class="card card-tonal">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <div style="min-width:0">
+            <div class="section-label">Sync Engine</div>
+            <div style="font-size:15px;font-weight:700" id="tx-phase">Idle — Ready to sync</div>
+            <div style="font-size:12px;color:var(--text-dim)" id="tx-summary">Use Sync All or quick actions below.</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button class="btn btn-sm btn-danger" id="tx-btn-stop" style="display:none">■ Stop</button>
+            <button class="btn btn-sm btn-primary" data-act="sync">Sync All</button>
+          </div>
+        </div>
+        <div class="m3-progress" id="tx-prog-wrap" style="display:none"><div id="tx-prog-fill"></div></div>
+        <div class="toast-file" id="tx-file-box">
+          <div class="toast-file-row">
+            <span class="toast-file-name" id="tx-file-name"></span>
+            <span class="toast-file-stat" id="tx-file-stat"></span>
+          </div>
+          <div class="m3-progress ok"><div id="tx-file-fill"></div></div>
+        </div>
+        <div class="chip-row">
+          <button class="chip chip-assist" data-act="preview">Preview All</button>
+          <button class="chip chip-assist" data-act="push">↑ Push All</button>
+          <button class="chip chip-assist" data-act="pull">↓ Pull All</button>
+          <button class="chip chip-assist" id="btn-export-quick">⬇ Export .agysync.zip</button>
+          <label class="chip chip-assist" for="file-import-input" style="cursor:pointer">⬆ Import .agysync.zip</label>
+        </div>
+      </div>
+
+      <!-- FilterChip Sub-Tabs (All, Uploads, Pulls, Merged, Errors) -->
+      <div class="chip-row">
+        <button class="chip selected" data-tfilter="all">All</button>
+        <button class="chip" data-tfilter="upload">Uploads</button>
+        <button class="chip" data-tfilter="pull">Pulls</button>
+        <button class="chip" data-tfilter="merge">Merged</button>
+        <button class="chip" data-tfilter="err">Errors</button>
+        <span class="chip-spacer"></span>
+        <button class="chip" id="btn-toggle-raw">Raw Log</button>
+      </div>
+
+      <div class="raw-log" id="logbox">No sync activity yet.</div>
+      <div class="transfer-list" id="transfer-list"></div>
+    </section>
+
+    <!-- TAB 3: STORAGE HEALTH, SELECTIVE CHATS & BACKUPS -->
+    <section class="view-pane" id="view-health">
+      <div class="card card-tonal">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <div style="min-width:0">
+            <div class="section-label">Storage &amp; Repo Health</div>
+            <div style="font-size:15px;font-weight:700" id="hl-headline">Inspecting chats &amp; delta chains...</div>
+            <div style="font-size:12px;color:var(--text-dim)" id="hl-sub">Compact delta chains anytime to keep your GitHub sync repo lean.</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-sm" id="btn-hl-refresh">↻ Refresh</button>
+            <button class="btn btn-sm btn-primary" id="btn-hl-compact">⚡ Compact All Deltas</button>
+          </div>
+        </div>
+        <div class="stat-grid">
+          <div class="stat-tile"><small>Total Chats</small><strong id="hl-stat-chats">0</strong></div>
+          <div class="stat-tile"><small>Chat Footprint</small><strong id="hl-stat-size">0 B</strong></div>
+          <div class="stat-tile"><small>Pending Deltas</small><strong id="hl-stat-deltas">0</strong></div>
+          <div class="stat-tile"><small>Local Backups</small><strong id="hl-stat-backups">0</strong></div>
+        </div>
+      </div>
+
+      <!-- Selective Chat Sync List -->
+      <div class="card card-tonal">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div class="section-label" style="margin:0">Chats &amp; Selective Sync</div>
+          <input class="input" id="hl-chat-search" placeholder="Filter chats by title or ID..." style="max-width:260px;padding:6px 10px;font-size:12px" />
+        </div>
+        <div class="item-list" id="hl-chat-list"></div>
+      </div>
+
+      <!-- In-App Backups & Trash Restore -->
+      <div class="card card-tonal">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div>
+            <div class="section-label" style="margin:0">Backups &amp; Trash Restore</div>
+            <div style="font-size:11.5px;color:var(--text-dim)" id="bk-sub">Every overwritten chat or deleted file is backed up here before replacement.</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <button class="chip selected" data-bfilter="all">All</button>
+            <button class="chip" data-bfilter="conflict">Conflicts</button>
+            <button class="chip" data-bfilter="trash">Trash</button>
+            <button class="btn btn-sm btn-danger" id="btn-bk-clear">Clear All</button>
+          </div>
+        </div>
+        <div class="item-list" id="bk-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Bottom NavigationBar with BadgedBox counters -->
+  <nav class="bottom-nav" aria-label="Primary navigation">
+    <div class="bottom-nav-inner">
+      <button class="nav-item active" data-nav="projects">
+        <span class="nav-pill">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+          </svg>
+          <span class="nav-badge" id="badge-projects">0</span>
+        </span>
+        <span>Projects</span>
+      </button>
+      <button class="nav-item" data-nav="health">
+        <span class="nav-pill">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
+            <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
+            <line x1="12" y1="22.08" x2="12" y2="12"></line>
+          </svg>
+          <span class="nav-badge hidden" id="badge-health">0</span>
+        </span>
+        <span>Health</span>
+      </button>
+      <button class="nav-item" data-nav="transfers">
+        <span class="nav-pill">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="17 1 21 5 17 9"></polyline>
+            <line x1="3" y1="5" x2="21" y2="5"></line>
+            <polyline points="7 23 3 19 7 15"></polyline>
+            <line x1="21" y1="19" x2="3" y2="19"></line>
+          </svg>
+          <span class="nav-badge hidden" id="badge-transfers">0</span>
+        </span>
+        <span>Transfers</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- Floating Bottom Progress Toast (neatly above Bottom NavigationBar) -->
+  <div class="toast" id="banner" role="status" aria-live="polite">
+    <div class="toast-row">
+      <div class="toast-msg" id="bt-msg"></div>
+      <div style="display:flex;gap:6px;flex-shrink:0">
+        <button class="btn btn-sm btn-danger" id="btn-cancel-sync" style="display:none">■ Stop</button>
+        <button class="btn btn-sm" id="btn-bt-log">Logs ▴</button>
+        <button class="btn btn-sm btn-ghost" id="btn-bt-close" aria-label="Close">×</button>
+      </div>
+    </div>
+    <div class="m3-progress" id="bt-prog-wrap" style="display:none"><div id="bt-prog-fill"></div></div>
+    <div class="toast-file" id="bt-file-box">
+      <div class="toast-file-row">
+        <span class="toast-file-name" id="bt-file-name"></span>
+        <span class="toast-file-stat" id="bt-file-stat"></span>
+      </div>
+      <div class="m3-progress ok"><div id="bt-file-fill"></div></div>
+    </div>
+    <div class="toast-log" id="bt-log">No sync activity yet.</div>
+  </div>
+
+  <!-- Add Project Dialog -->
+  <div class="dialog-backdrop" id="add-proj-backdrop">
+    <div class="dialog dialog-sm" role="dialog" aria-modal="true">
+      <div class="dialog-head">
+        <h2>Add Project</h2>
+        <button class="btn-icon" id="btn-close-add-proj" aria-label="Close">×</button>
+      </div>
+      <div class="dialog-body">
+        <div class="field">
+          <label>Local PC Folder</label>
+          <div class="input-row">
+            <input class="input" id="new-map-path" placeholder="C:\Users\You\Projects\my-app" />
+            <button class="btn btn-sm btn-tonal" id="btn-browse-project">Browse…</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>Project Name</label>
+          <input class="input" id="new-map-name" placeholder="my-app (match Android name)" />
+        </div>
+        <div class="grid2">
+          <div class="field">
+            <label>GitHub Repository (owner/repo)</label>
+            <input class="input" id="new-map-repo" placeholder="auto-detected if .git exists" />
+          </div>
+          <div class="field">
+            <label>Branch</label>
+            <input class="input" id="new-map-branch" value="main" placeholder="main" />
+          </div>
+        </div>
+      </div>
+      <div class="dialog-foot">
+        <button class="btn btn-ghost" id="btn-cancel-add-proj">Cancel</button>
+        <button class="btn btn-primary" id="btn-add-map">Add Project</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Scrollable Material 3 Settings Dialog -->
+  <div class="dialog-backdrop" id="settings-backdrop">
+    <div class="dialog" role="dialog" aria-modal="true">
+      <div class="dialog-head">
+        <h2>Sync Settings</h2>
+        <button class="btn-icon" id="btn-close-settings" aria-label="Close">×</button>
+      </div>
+      <div class="dialog-body">
+        <!-- Theme Selector -->
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <div class="section-label">Appearance</div>
+          <div class="segmented" id="theme-segmented">
+            <button class="seg-btn" data-theme-choice="system">System</button>
+            <button class="seg-btn" data-theme-choice="light">Light</button>
+            <button class="seg-btn" data-theme-choice="dark">Dark</button>
+          </div>
+        </div>
+
+        <!-- Backend Store -->
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <div class="section-label">Chats &amp; Global Backend</div>
+          <div class="segmented">
+            <button class="seg-btn active" data-tab="github">GitHub</button>
+            <button class="seg-btn" data-tab="gdrive">Google Drive</button>
+            <button class="seg-btn" data-tab="file">File / Folder</button>
+          </div>
+
+          <div data-pane="github" style="display:flex;flex-direction:column;gap:10px">
+            <div class="field">
+              <label>Personal Access Token (shared across Chats &amp; all project repos)</label>
+              <input class="input" id="gh-token" type="password" placeholder="ghp_... or github_pat_..." />
+            </div>
+            <div class="field">
+              <label>Chats Repository (owner/repo)</label>
+              <input class="input" id="gh-repo" placeholder="username/my-antigravity-chats" />
+            </div>
+            <div class="grid2">
+              <div class="field"><label>Chats Branch</label><input class="input" id="gh-branch" placeholder="main" /></div>
+              <div class="field"><label>Folder Prefix</label><input class="input" id="gh-base" placeholder="antigravity-sync" /></div>
+            </div>
+            <div><button class="btn btn-sm btn-tonal" data-act="test">Test Chats GitHub Repo</button></div>
+          </div>
+
+          <div data-pane="gdrive" style="display:none;flex-direction:column;gap:10px">
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+              <span class="pill warn" id="gd-badge">Not connected</span>
+              <div style="display:flex;gap:8px">
+                <button class="btn btn-sm btn-primary" data-act="gd-auth">Sign in with Google</button>
+                <button class="btn btn-sm btn-danger" id="btn-gd-disconnect" style="display:none">Disconnect</button>
+              </div>
+            </div>
+            <div class="grid2">
+              <div class="field"><label>Drive Folder Name</label><input class="input" id="gd-folder" placeholder="AntigravitySync" /></div>
+              <div class="field"><label>Google OAuth Client ID</label><input class="input" id="gd-client-id" placeholder="xxxx.apps.googleusercontent.com" /></div>
+            </div>
+            <div class="grid2">
+              <div class="field"><label>OAuth Client Secret (optional)</label><input class="input" id="gd-client-secret" type="password" placeholder="Optional" /></div>
+              <div class="field"><label>Refresh Token (optional)</label><input class="input" id="gd-refresh" type="password" placeholder="1//0g..." /></div>
+            </div>
+            <div><button class="btn btn-sm btn-tonal" data-act="test">Test Google Drive</button></div>
+          </div>
+
+          <div data-pane="file" style="display:none;flex-direction:column;gap:10px">
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn btn-sm btn-primary" id="btn-export">⬇ Download .agysync.zip</button>
+              <label class="btn btn-sm btn-tonal" for="file-import-input" style="cursor:pointer">⬆ Import .agysync.zip</label>
+            </div>
+            <div class="dropzone" id="dropzone">Drag &amp; drop an <code>.agysync.zip</code> archive here to import chats &amp; projects safely.</div>
+            <div class="field">
+              <label>Shared Sync Folder (Syncthing, USB, Drive Desktop)</label>
+              <div class="input-row">
+                <input class="input" id="file-sync-dir" placeholder="C:\Users\You\Google Drive\AntigravitySync" />
+                <button class="btn btn-sm btn-tonal" id="btn-browse-sync-dir">Browse…</button>
+              </div>
+            </div>
+            <div><button class="btn btn-sm btn-tonal" data-act="test">Test Sync Folder</button></div>
+          </div>
+        </div>
+
+        <!-- Device & Paths -->
+        <div style="display:flex;flex-direction:column;gap:10px">
+          <div class="section-label">Device &amp; Storage</div>
+          <div class="grid2">
+            <div class="field"><label>Device Name</label><input class="input" id="device-name" /></div>
+            <div class="field"><label>Antigravity App Data Folder</label><input class="input" id="app-data-dir" /></div>
+          </div>
+        </div>
+
+        <!-- Options & Automation -->
+        <div style="display:flex;flex-direction:column;gap:6px">
+          <div class="section-label">Sync Behavior &amp; Automation</div>
+          <label class="switch-row"><div class="switch-copy"><strong>Sync Chats &amp; Artifacts</strong><small>Conversations, brain notes, annotations &amp; summaries</small></div><input class="m3-switch" type="checkbox" id="sync-chats" checked /></label>
+          <label class="switch-row"><div class="switch-copy"><strong>Skip Heavy System Logs</strong><small>Excludes brain/.system_generated logs for faster sync</small></div><input class="m3-switch" type="checkbox" id="skip-logs" checked /></label>
+          <label class="switch-row"><div class="switch-copy"><strong>Sync Project Files &amp; Repositories</strong><small>Respects .gitignore + skips .git, node_modules, build, dist</small></div><input class="m3-switch" type="checkbox" id="sync-files" checked /></label>
+          <label class="switch-row"><div class="switch-copy"><strong>Include Default Projects Folder</strong><small id="def-proj-hint">~/.gemini/config/projects/*</small></div><input class="m3-switch" type="checkbox" id="inc-def-proj" checked /></label>
+          <label class="switch-row"><div class="switch-copy"><strong>Share Project Repo List Across Devices</strong><small>Auto-syncs project names &amp; repo URLs (no tokens) with Android</small></div><input class="m3-switch" type="checkbox" id="sync-reg" checked /></label>
+          <label class="switch-row"><div class="switch-copy"><strong>Propagate File Deletions</strong><small>Backs up removed files to .sync-trash first (chats never auto-deleted)</small></div><input class="m3-switch" type="checkbox" id="prop-del" checked /></label>
+
+          <div class="grid2" style="margin-top:6px">
+            <div class="field">
+              <label>Chat Conflict Policy</label>
+              <select id="chat-conflict-mode">
+                <option value="ask">Ask me on conflict (PC is Main by default)</option>
+                <option value="pc_wins">PC is Main (always keep PC chat version)</option>
+                <option value="auto_merge">Auto-merge both sides chronologically</option>
+                <option value="keep_local">Always keep this device's chat version</option>
+                <option value="keep_remote">Always keep Remote chat version</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>File Conflict Policy</label>
+              <select id="conflict-policy">
+                <option value="newest">Newest wins (backup loser)</option>
+                <option value="keep_both">Keep both files</option>
+                <option value="local_wins">Laptop wins</option>
+                <option value="remote_wins">Remote wins</option>
+              </select>
+            </div>
+          </div>
+          <div class="grid2" style="margin-top:4px">
+            <div class="field"><label>Max File Size (MB)</label><input class="input" id="max-mb" type="number" min="1" max="200" value="25" /></div>
+            <div class="field">
+              <label>Sync Recent Chats Only</label>
+              <select id="chat-max-age">
+                <option value="0">All chats (no age limit)</option>
+                <option value="30">Last 30 days</option>
+                <option value="90">Last 90 days</option>
+                <option value="180">Last 180 days</option>
+              </select>
+            </div>
+          </div>
+          <label class="switch-row"><div class="switch-copy"><strong>Skip Legacy .pb Chats</strong><small>Only sync modern SQLite .db conversations (saves space &amp; bandwidth)</small></div><input class="m3-switch" type="checkbox" id="skip-legacy-pb" /></label>
+
+          <div class="grid2" style="align-items:center;margin-top:4px">
+            <label class="switch-row"><div class="switch-copy"><strong>Instant Watch Sync</strong><small>Auto-sync tiny delta right after a chat reply settles</small></div><input class="m3-switch" type="checkbox" id="watch-sync" /></label>
+            <div class="field">
+              <label>Watch Idle Delay</label>
+              <select id="watch-debounce">
+                <option value="10">10 seconds</option>
+                <option value="15">15 seconds</option>
+                <option value="30">30 seconds</option>
+                <option value="60">60 seconds</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid2" style="align-items:center;margin-top:4px">
+            <label class="switch-row"><div class="switch-copy"><strong>Auto-Sync While Open</strong><small>Background periodic sync</small></div><input class="m3-switch" type="checkbox" id="auto-sync" /></label>
+            <div class="field">
+              <label>Auto-Sync Interval</label>
+              <select id="auto-interval">
+                <option value="5">Every 5 minutes</option>
+                <option value="15">Every 15 minutes</option>
+                <option value="30">Every 30 minutes</option>
+                <option value="60">Every 60 minutes</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- Direct Home Wi-Fi (LAN) Fast-Sync -->
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <div class="section-label">Direct Home Wi-Fi (LAN) Fast-Sync</div>
+          <label class="switch-row"><div class="switch-copy"><strong>Enable Local Wi-Fi Fast-Sync Server</strong><small>Let your Android phone sync directly over home Wi-Fi in milliseconds (token-protected)</small></div><input class="m3-switch" type="checkbox" id="lan-enabled" /></label>
+          <div class="grid2">
+            <div class="field"><label>LAN Sync Port</label><input class="input" id="lan-port" type="number" min="1024" max="65535" value="45171" /></div>
+            <div class="field">
+              <label>Your PC LAN URL (enter on Android or tap Discover)</label>
+              <div class="input-row">
+                <input class="input" id="lan-url-display" readonly placeholder="Enable LAN Fast-Sync &amp; Save" />
+                <button type="button" class="btn btn-sm btn-tonal" id="btn-copy-lan-url">Copy</button>
+              </div>
+            </div>
+          </div>
+          <div class="field">
+            <label>LAN Pairing Secret (paste into Android Sync Settings)</label>
+            <div class="input-row">
+              <input class="input" id="lan-secret-display" readonly placeholder="Auto-generated when LAN Fast-Sync is enabled" />
+              <button type="button" class="btn btn-sm btn-tonal" id="btn-reveal-lan-secret">Show &amp; Copy</button>
+              <button type="button" class="btn btn-sm" id="btn-regen-lan-secret">Regenerate</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="dialog-foot">
+        <button class="btn btn-ghost" id="btn-cancel-settings">Close</button>
+        <button class="btn btn-tonal" id="btn-save">Save Settings</button>
+        <button class="btn btn-primary" id="btn-save-sync">Save &amp; Sync All</button>
+      </div>
+    </div>
+  </div>
+
+  <input id="file-import-input" type="file" accept=".zip,.agysync.zip" style="display:none" />
+
+  <!-- Interactive Chat Conflict Resolver Dialog -->
+  <div class="dialog-backdrop" id="conflict-backdrop" style="z-index:95">
+    <div class="dialog dialog-lg" role="dialog" aria-modal="true">
+      <div class="dialog-head">
+        <div style="min-width:0">
+          <h2 id="cf-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Resolve Chat Conflict</h2>
+          <div id="cf-subtitle" style="font-size:12px;color:var(--text-dim);margin-top:2px"></div>
+        </div>
+        <span class="pill warn">Action Needed</span>
+      </div>
+      <div class="dialog-body">
+        <div class="cf-presets" id="cf-presets">
+          <button type="button" class="cf-preset" id="cf-preset-local" data-cf-mode="keep_local">
+            <strong id="cf-lbl-local">💻 Keep PC Version (Main)</strong>
+            <small id="cf-sub-local">Discard remote side (backed up)</small>
+          </button>
+          <button type="button" class="cf-preset" id="cf-preset-remote" data-cf-mode="keep_remote">
+            <strong id="cf-lbl-remote">📱 Keep Android Version</strong>
+            <small id="cf-sub-remote">Discard local side (backed up)</small>
+          </button>
+          <button type="button" class="cf-preset" id="cf-preset-merge" data-cf-mode="merge_both">
+            <strong>⇄ Merge Both Sides</strong>
+            <small>Keep all PC &amp; Android messages in time order</small>
+          </button>
+          <button type="button" class="cf-preset" id="cf-preset-custom" data-cf-mode="custom_messages">
+            <strong>☑ Pick Specific Messages</strong>
+            <small>Check/uncheck individual messages below</small>
+          </button>
+        </div>
+
+        <div class="cf-summary-box" id="cf-file-summary"></div>
+
+        <div class="cf-cols" id="cf-cols">
+          <div class="cf-col">
+            <div class="cf-col-head">
+              <div class="cf-col-title" id="cf-col-local-title">💻 PC Messages</div>
+              <div style="display:flex;gap:4px">
+                <button type="button" class="btn btn-sm" id="cf-sel-all-local">All</button>
+                <button type="button" class="btn btn-sm btn-ghost" id="cf-sel-none-local">None</button>
+              </div>
+            </div>
+            <div class="cf-msg-list" id="cf-local-list"></div>
+          </div>
+          <div class="cf-col">
+            <div class="cf-col-head">
+              <div class="cf-col-title" id="cf-col-remote-title">📱 Android Messages</div>
+              <div style="display:flex;gap:4px">
+                <button type="button" class="btn btn-sm" id="cf-sel-all-remote">All</button>
+                <button type="button" class="btn btn-sm btn-ghost" id="cf-sel-none-remote">None</button>
+              </div>
+            </div>
+            <div class="cf-msg-list" id="cf-remote-list"></div>
+          </div>
+        </div>
+      </div>
+      <div class="dialog-foot" style="flex-wrap:wrap">
+        <label class="cf-apply-all" id="cf-apply-all-wrap">
+          <input type="checkbox" id="cf-apply-all" />
+          <span>Apply to all remaining conflicts</span>
+        </label>
+        <button type="button" class="btn btn-ghost" id="cf-btn-skip">Skip Chat for Now</button>
+        <button type="button" class="btn btn-primary" id="cf-btn-apply">Apply Choice &amp; Continue Sync</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let activeTab = 'github';
+    let activeNav = 'projects';
+    let projFilter = 'all';
+    let projSearch = '';
+    let txFilter = 'all';
+    let backupFilter = 'all';
+    let chatHealthSearch = '';
+    let latestHealth = null;
+    let latestBackups = null;
+    let excludedChatIds = [];
+    let expandedProjects = new Set();
+    let mappings = [];
+    let parentDirs = [];
+    let latestStatus = null;
+    let latestConfig = null;
+    let logLines = [];
+    let busy = false;
+    const $ = id => document.getElementById(id);
+
+    function esc(s) {
+      return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
+
+    function fmtBytes(n) {
+      const b = Number(n || 0);
+      if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+      if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+      return `${b} B`;
+    }
+
+    /* ---- Theme Engine (System / Light / Dark) ---- */
+    const mediaLight = window.matchMedia('(prefers-color-scheme: light)');
+    function applyTheme(mode) {
+      const choice = (mode === 'light' || mode === 'dark') ? mode : 'system';
+      try { localStorage.setItem('agy_sync_theme', choice); } catch {}
+      const effective = choice === 'system' ? (mediaLight.matches ? 'light' : 'dark') : choice;
+      document.documentElement.setAttribute('data-theme', effective);
+      document.querySelectorAll('[data-theme-choice]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.themeChoice === choice);
+      });
+    }
+    mediaLight.addEventListener('change', () => {
+      let cur = 'system';
+      try { cur = localStorage.getItem('agy_sync_theme') || 'system'; } catch {}
+      if (cur === 'system') applyTheme('system');
+    });
+    applyTheme((() => { try { return localStorage.getItem('agy_sync_theme') || 'system'; } catch { return 'system'; } })());
+    document.querySelectorAll('[data-theme-choice]').forEach(btn => {
+      btn.addEventListener('click', () => applyTheme(btn.dataset.themeChoice));
+    });
+
+    /* ---- Navigation & Dialogs ---- */
+    function switchNav(nav) {
+      activeNav = nav;
+      document.querySelectorAll('[data-nav]').forEach(b => b.classList.toggle('active', b.dataset.nav === nav));
+      $('view-projects').classList.toggle('active', nav === 'projects');
+      $('view-health').classList.toggle('active', nav === 'health');
+      $('view-transfers').classList.toggle('active', nav === 'transfers');
+      if (nav === 'health') loadHealthAndBackups();
+    }
+    document.querySelectorAll('[data-nav]').forEach(b => b.addEventListener('click', () => switchNav(b.dataset.nav)));
+
+    function openSettings() { $('settings-backdrop').classList.add('open'); }
+    function closeSettings() { $('settings-backdrop').classList.remove('open'); }
+    function openAddProj() { $('add-proj-backdrop').classList.add('open'); $('new-map-path').focus(); }
+    function closeAddProj() { $('add-proj-backdrop').classList.remove('open'); }
+
+    $('btn-open-settings').addEventListener('click', openSettings);
+    $('btn-status-settings').addEventListener('click', openSettings);
+    $('btn-close-settings').addEventListener('click', closeSettings);
+    $('btn-cancel-settings').addEventListener('click', closeSettings);
+    $('settings-backdrop').addEventListener('click', e => { if (e.target === $('settings-backdrop')) closeSettings(); });
+
+    $('btn-open-add-proj').addEventListener('click', openAddProj);
+    $('btn-close-add-proj').addEventListener('click', closeAddProj);
+    $('btn-cancel-add-proj').addEventListener('click', closeAddProj);
+    $('add-proj-backdrop').addEventListener('click', e => { if (e.target === $('add-proj-backdrop')) closeAddProj(); });
+    $('status-card-toggle').addEventListener('click', () => $('status-card').classList.toggle('open'));
+
+    /* ---- Progress & Banner ---- */
+    function setFileProgress(file) {
+      const pairs = [
+        [$('bt-file-box'), $('bt-file-name'), $('bt-file-stat'), $('bt-file-fill')],
+        [$('tx-file-box'), $('tx-file-name'), $('tx-file-stat'), $('tx-file-fill')]
+      ];
+      for (const [box, nameEl, statEl, fillEl] of pairs) {
+        if (!box) continue;
+        if (!file || !file.name) {
+          box.className = 'toast-file';
+          continue;
+        }
+        const isPull = file.direction === 'pull';
+        box.className = 'toast-file show';
+        const partSuffix = file.partLabel ? ` [${file.partLabel}]` : '';
+        nameEl.textContent = (isPull ? '↓ ' : '↑ ') + file.name + partSuffix;
+        const pct = Math.max(0, Math.min(100, Number(file.pct || 0)));
+        statEl.textContent = file.total > 0 ? `${fmtBytes(file.loaded)} / ${fmtBytes(file.total)} (${pct}%)` : `${pct}%`;
+        fillEl.style.width = `${pct}%`;
+        fillEl.parentElement.className = 'm3-progress ' + (isPull ? '' : 'ok');
+      }
+    }
+
+    function setBanner(kind, html, pct, file) {
+      const b = $('banner');
+      const msg = $('bt-msg');
+      const progWrap = $('bt-prog-wrap');
+      const progFill = $('bt-prog-fill');
+      const txWrap = $('tx-prog-wrap');
+      const txFill = $('tx-prog-fill');
+      if (!html) {
+        b.className = 'toast';
+        msg.innerHTML = '';
+        progWrap.style.display = 'none';
+        txWrap.style.display = 'none';
+        setFileProgress(null);
+        return;
+      }
+      b.className = 'toast show ' + (kind || 'info');
+      msg.innerHTML = html;
+      const plain = msg.textContent || '';
+      if (busy) $('tx-phase').textContent = plain;
+      if (typeof pct === 'number') {
+        const clamped = `${Math.max(0, Math.min(100, pct))}%`;
+        progWrap.style.display = 'block';
+        progFill.style.width = clamped;
+        txWrap.style.display = 'block';
+        txFill.style.width = clamped;
+      } else {
+        progWrap.style.display = 'none';
+        txWrap.style.display = 'none';
+      }
+      setFileProgress(file || null);
+    }
+
+    function setBusy(v) {
+      busy = !!v;
+      document.querySelectorAll('[data-act], [data-psync], [data-ptest]').forEach(el => { el.disabled = busy; });
+      $('btn-cancel-sync').style.display = busy ? 'inline-flex' : 'none';
+      $('tx-btn-stop').style.display = busy ? 'inline-flex' : 'none';
+      if (!busy) {
+        $('tx-phase').textContent = (latestStatus && latestStatus.lastError) ? 'Completed with issues' : 'Idle — Ready to sync';
+      }
+      updateBadges();
+    }
+
+    function switchTab(tab) {
+      activeTab = tab;
+      document.querySelectorAll('[data-tab]').forEach(el => el.classList.toggle('active', el.dataset.tab === tab));
+      document.querySelectorAll('[data-pane]').forEach(el => { el.style.display = el.dataset.pane === tab ? 'flex' : 'none'; });
+    }
+    document.querySelectorAll('[data-tab]').forEach(el => el.addEventListener('click', () => switchTab(el.dataset.tab)));
+
+    /* ---- Filters & Search ---- */
+    $('proj-search').addEventListener('input', e => {
+      readInlineMappings();
+      projSearch = e.target.value.trim().toLowerCase();
+      $('proj-search-box').classList.toggle('has-val', !!projSearch);
+      renderMappings();
+    });
+    $('proj-search-clear').addEventListener('click', () => {
+      readInlineMappings();
+      $('proj-search').value = '';
+      projSearch = '';
+      $('proj-search-box').classList.remove('has-val');
+      renderMappings();
+    });
+    document.querySelectorAll('[data-pfilter]').forEach(c => c.addEventListener('click', () => {
+      readInlineMappings();
+      projFilter = c.dataset.pfilter;
+      document.querySelectorAll('[data-pfilter]').forEach(x => x.classList.toggle('selected', x.dataset.pfilter === projFilter));
+      renderMappings();
+    }));
+    document.querySelectorAll('[data-tfilter]').forEach(c => c.addEventListener('click', () => {
+      txFilter = c.dataset.tfilter;
+      document.querySelectorAll('[data-tfilter]').forEach(x => x.classList.toggle('selected', x.dataset.tfilter === txFilter));
+      renderTransfers();
+    }));
+    $('btn-toggle-raw').addEventListener('click', () => {
+      const open = $('logbox').classList.toggle('open');
+      $('btn-toggle-raw').classList.toggle('selected', open);
+    });
+
+    /* ---- Render Parent Folders & Expandable Project Cards ---- */
+    function renderParents() {
+      const box = $('parent-list');
+      if (!parentDirs.length) {
+        box.innerHTML = '<div style="font-size:12px;color:var(--text-dim)">No parent folders added yet.</div>';
+        return;
+      }
+      box.innerHTML = parentDirs.map((d, i) => `
+        <div class="folder-chip">
+          <span style="word-break:break-all">${esc(d)}</span>
+          <button class="btn btn-sm btn-danger" onclick="removeParent(${i})">Remove</button>
+        </div>`).join('');
+    }
+    window.removeParent = i => { parentDirs.splice(i, 1); renderParents(); saveConfig(true); };
+
+    function readInlineMappings() {
+      for (let i = 0; i < mappings.length; i++) {
+        const en = document.querySelector(`[data-men="${i}"]`);
+        const lp = document.querySelector(`[data-mloc="${i}"]`);
+        const rp = document.querySelector(`[data-mrepo="${i}"]`);
+        const br = document.querySelector(`[data-mbr="${i}"]`);
+        const bp = document.querySelector(`[data-mbase="${i}"]`);
+        const sd = document.querySelector(`[data-mdir="${i}"]`);
+        const tk = document.querySelector(`[data-mtok="${i}"]`);
+        if (en) mappings[i].enabled = en.checked;
+        if (lp) mappings[i].localPath = lp.value.trim();
+        if (rp) mappings[i].githubRepo = rp.value.trim();
+        if (br) mappings[i].githubBranch = br.value.trim() || 'main';
+        if (bp) mappings[i].githubBasePath = bp.value.trim();
+        if (sd) mappings[i].syncDirection = sd.value || 'bidirectional';
+        if (tk && tk.value.trim()) mappings[i].githubToken = tk.value.trim();
+      }
+    }
+
+    function updateBadges() {
+      const pStates = (latestStatus && latestStatus.projectStates) || {};
+      let okCount = 0, errCount = 0;
+      for (const m of mappings) {
+        const ps = pStates[m.name];
+        if (ps && ps.lastError) errCount++;
+        else if (ps && ps.lastSummary) okCount++;
+      }
+      $('fc-all').textContent = String(mappings.length);
+      $('fc-ok').textContent = String(okCount);
+      $('fc-err').textContent = String(errCount);
+      $('badge-projects').textContent = String(mappings.length);
+      $('badge-projects').classList.toggle('hidden', mappings.length === 0);
+
+      const txBadge = $('badge-transfers');
+      const logErrs = logLines.filter(l => l.includes('[ERR]')).length;
+      if (busy) {
+        txBadge.textContent = '•';
+        txBadge.className = 'nav-badge';
+      } else if (errCount > 0 || logErrs > 0) {
+        txBadge.textContent = String(errCount || logErrs);
+        txBadge.className = 'nav-badge err';
+      } else {
+        txBadge.className = 'nav-badge hidden';
+      }
+    }
+
+    function renderMappings() {
+      updateBadges();
+      const box = $('map-list');
+      const pStates = (latestStatus && latestStatus.projectStates) || {};
+
+      if (!mappings.length) {
+        box.innerHTML = `<div class="empty-state">
+          <div style="font-weight:700;color:var(--text);margin-bottom:6px">No projects configured yet</div>
+          <div>Tap <b>Discover</b> to auto-detect Antigravity workspaces and GitHub remotes, or tap <b>+ Add Project</b>.</div>
+        </div>`;
+        return;
+      }
+
+      const items = mappings.map((m, idx) => ({ m, idx, ps: pStates[m.name] || null })).filter(({ m, ps }) => {
+        if (projFilter === 'ok' && !(ps && ps.lastSummary && !ps.lastError)) return false;
+        if (projFilter === 'err' && !(ps && ps.lastError)) return false;
+        if (projSearch) {
+          const hay = `${m.name} ${m.localPath || ''} ${m.githubRepo || ''}`.toLowerCase();
+          if (!hay.includes(projSearch)) return false;
+        }
+        return true;
+      });
+
+      if (!items.length) {
+        box.innerHTML = `<div class="empty-state">No projects match this filter.</div>`;
+        return;
+      }
+
+      box.innerHTML = items.map(({ m, idx, ps }) => {
+        const isOpen = expandedProjects.has(m.name);
+        const hasErr = !!(ps && ps.lastError);
+        let pillCls = 'pill';
+        let pillTxt = m.githubRepo ? 'Ready' : `Global (${activeTab})`;
+        if (hasErr) { pillCls = 'pill err'; pillTxt = 'Error'; }
+        else if (ps && ps.lastSummary) { pillCls = 'pill ok'; pillTxt = ps.lastSummary; }
+
+        const subText = m.githubRepo
+          ? `${m.githubRepo} • ${m.githubBranch || 'main'}`
+          : (m.localPath || 'Uses global sync store');
+
+        return `
+        <article class="proj-card ${isOpen ? 'open' : ''} ${hasErr ? 'has-err' : ''}" data-pcard="${idx}">
+          <div class="proj-summary" onclick="toggleProjCard('${esc(m.name)}', event)">
+            <input type="checkbox" class="proj-check" data-men="${idx}" ${m.enabled !== false ? 'checked' : ''} onclick="event.stopPropagation()" onchange="readInlineMappings();saveConfig(true)" />
+            <div class="proj-info">
+              <div class="proj-top">
+                <span class="proj-title">${esc(m.name)}</span>
+                <span class="${pillCls}">${esc(pillTxt)}</span>
+              </div>
+              <div class="proj-meta">${esc(subText)}</div>
+            </div>
+            <div class="proj-quick" onclick="event.stopPropagation()">
+              ${m.githubRepo ? `<button class="btn btn-sm btn-tonal" data-psync="${esc(m.name)}" onclick="syncProject('${esc(m.name)}')" ${busy ? 'disabled' : ''}>Sync</button>` : ''}
+              <svg class="ico chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </div>
+          </div>
+          ${hasErr ? `<div class="proj-err-bar">⚠ ${esc(ps.lastError)}</div>` : ''}
+          <div class="proj-details">
+            <div class="field">
+              <label>Local PC Folder</label>
+              <div class="input-row">
+                <input class="input" data-mloc="${idx}" value="${esc(m.localPath || '')}" placeholder="Local folder path" />
+                <button class="btn btn-sm" onclick="browseForMapping(${idx})">Browse…</button>
+              </div>
+            </div>
+            <div class="grid3">
+              <div class="field"><label>GitHub Repo</label><input class="input" data-mrepo="${idx}" value="${esc(m.githubRepo || '')}" placeholder="owner/repo" /></div>
+              <div class="field"><label>Branch</label><input class="input" data-mbr="${idx}" value="${esc(m.githubBranch || 'main')}" placeholder="main" /></div>
+              <div class="field"><label>Subfolder (opt.)</label><input class="input" data-mbase="${idx}" value="${esc(m.githubBasePath || '')}" placeholder="Optional" /></div>
+            </div>
+            <div class="grid2">
+              <div class="field">
+                <label>Sync Direction</label>
+                <select data-mdir="${idx}" onchange="readInlineMappings();saveConfig(true)">
+                  <option value="bidirectional" ${(m.syncDirection || 'bidirectional') === 'bidirectional' ? 'selected' : ''}>⇄ Smart 2-Way (only changed)</option>
+                  <option value="push_only" ${m.syncDirection === 'push_only' ? 'selected' : ''}>↑ Send Only (PC → Repo)</option>
+                  <option value="pull_only" ${m.syncDirection === 'pull_only' ? 'selected' : ''}>↓ Receive Only (Repo → PC)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Per-Repo PAT (optional)</label>
+                <input class="input" data-mtok="${idx}" type="password" placeholder="${m.hasGithubToken ? 'Saved (' + esc(m.githubTokenMasked || '••••') + ')' : 'Defaults to global PAT'}" />
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:2px">
+              <div style="display:flex;gap:8px">
+                ${m.githubRepo ? `<button class="btn btn-sm" data-ptest="${esc(m.name)}" onclick="testProject('${esc(m.name)}')" ${busy ? 'disabled' : ''}>Test Repo</button>` : ''}
+                <button class="btn btn-sm btn-tonal" onclick="saveConfig(false)">Save</button>
+              </div>
+              <button class="btn btn-sm btn-danger" onclick="removeMapping(${idx})">Remove</button>
+            </div>
+          </div>
+        </article>`;
+      }).join('');
+    }
+
+    window.toggleProjCard = name => {
+      readInlineMappings();
+      if (expandedProjects.has(name)) expandedProjects.delete(name);
+      else expandedProjects.add(name);
+      renderMappings();
+    };
+    window.removeMapping = i => { readInlineMappings(); mappings.splice(i, 1); renderMappings(); saveConfig(true); };
+    window.browseForMapping = async i => {
+      readInlineMappings();
+      const r = await api('/api/pick-folder', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'Select folder for ' + mappings[i].name }) });
+      if (r.ok && r.path) {
+        mappings[i].localPath = r.path;
+        if (!mappings[i].githubRepo && r.githubRepo) {
+          mappings[i].githubRepo = r.githubRepo;
+          mappings[i].githubBranch = r.githubBranch || 'main';
+        }
+        renderMappings();
+        saveConfig(true);
+      }
+    };
+    window.testProject = async name => {
+      if (!(await saveConfig(true))) return;
+      setBusy(true);
+      setBanner('info', `Testing GitHub repository for ${esc(name)}...`);
+      try {
+        const r = await api('/api/projects/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
+        setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
+      } finally { setBusy(false); loadAll(); }
+    };
+    window.syncProject = async name => {
+      if (!(await saveConfig(true))) return;
+      setBusy(true);
+      setBanner('info', `Syncing ${esc(name)}...`, 20);
+      try {
+        const r = await api('/api/projects/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, direction: 'bidirectional' }) });
+        setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
+      } finally { setBusy(false); loadAll(); }
+    };
+
+    /* ---- Transfers & Logs Classifier ---- */
+    function classifyLog(line) {
+      const m = /^\[(\d\d:\d\d:\d\d)\]\s*(.*)$/.exec(line || '');
+      const time = m ? m[1] : '';
+      const body = m ? m[2] : String(line || '');
+      if (body.includes('[ERR]') || /failed|error/i.test(body)) return { time, body, kind: 'err', pill: 'ERROR', pillCls: 'pill err' };
+      if (body.includes('↑') || /uploaded|pushed/i.test(body)) return { time, body, kind: 'upload', pill: 'UPLOAD', pillCls: 'pill ok' };
+      if (body.includes('↓') || /pulled|downloaded/i.test(body)) return { time, body, kind: 'pull', pill: 'PULL', pillCls: 'pill info' };
+      if (/merged/i.test(body)) return { time, body, kind: 'merge', pill: 'MERGED', pillCls: 'pill info' };
+      if (body.includes('[OK]')) return { time, body, kind: 'ok', pill: 'OK', pillCls: 'pill ok' };
+      if (body.includes('[WARN]')) return { time, body, kind: 'warn', pill: 'WARN', pillCls: 'pill warn' };
+      return { time, body, kind: 'info', pill: 'INFO', pillCls: 'pill' };
+    }
+
+    function renderTransfers() {
+      const rawTxt = logLines.length ? logLines.slice().reverse().join('\n') : 'No sync activity yet.';
+      $('logbox').textContent = rawTxt;
+      $('bt-log').textContent = rawTxt;
+
+      const list = $('transfer-list');
+      const parsed = logLines.slice().reverse().map(classifyLog).filter(item => {
+        if (txFilter === 'all') return true;
+        return item.kind === txFilter;
+      });
+      if (!parsed.length) {
+        list.innerHTML = `<div class="empty-state">No ${txFilter === 'all' ? 'activity' : txFilter + ' events'} recorded yet.</div>`;
+        return;
+      }
+      list.innerHTML = parsed.slice(0, 120).map(item => `
+        <div class="transfer-item">
+          <span class="${item.pillCls}">${item.pill}</span>
+          <div class="transfer-body">
+            <div class="transfer-msg">${esc(item.body)}</div>
+            ${item.time ? `<div class="transfer-time">${esc(item.time)}</div>` : ''}
+          </div>
+        </div>`).join('');
+      updateBadges();
+    }
+
+    /* ---- Populate & Collect Config ---- */
+    function populate(cfg, status) {
+      if (!cfg) return;
+      latestConfig = cfg;
+      latestStatus = status || latestStatus;
+      mappings = Array.isArray(cfg.projectMappings) ? cfg.projectMappings.map(m => ({ ...m })) : [];
+      parentDirs = Array.isArray(cfg.projectParentDirs) ? cfg.projectParentDirs.slice() : [];
+      const repoCount = mappings.filter(m => m.enabled !== false && m.githubRepo).length;
+      const lastTxt = status && status.lastSyncAt ? new Date(status.lastSyncAt).toLocaleString() : 'Never';
+      $('hdr-platform').textContent = cfg.platform || 'Laptop';
+      $('hdr-sub').textContent = `${cfg.deviceName} • ${mappings.length} projects (${repoCount} repos) • Last: ${lastTxt}`;
+
+      // Status card
+      const dot = $('status-dot');
+      dot.className = 'status-dot ' + (busy ? 'run' : (status && status.lastError ? 'err' : (status && status.lastSyncAt ? 'ok' : '')));
+      $('status-title').textContent = (status && status.lastSummary) ? status.lastSummary : 'Chats & Global Sync Ready';
+      $('status-sub').textContent = (status && status.lastError)
+        ? ('⚠ ' + status.lastError)
+        : `Store: ${(cfg.provider || 'github').toUpperCase()}${cfg.githubRepo && cfg.provider === 'github' ? ' (' + cfg.githubRepo + ')' : ''} • ${parentDirs.length} parent folder(s)`;
+      $('chats-store-summary').textContent = `Chats backend: ${(cfg.provider || 'github').toUpperCase()} • Tracked chat items: ${(status && status.trackedCount) || 0}`;
+      $('tx-summary').textContent = (status && status.lastSummary) ? `${status.lastSummary} • Last sync: ${lastTxt}` : `Last sync: ${lastTxt}`;
+
+      switchTab(cfg.provider || 'github');
+
+      $('gh-repo').value = cfg.githubRepo || '';
+      $('gh-branch').value = cfg.githubBranch || 'main';
+      $('gh-base').value = cfg.githubBasePath || 'antigravity-sync';
+      $('gh-token').value = '';
+      $('gh-token').placeholder = cfg.hasGithubToken ? `Saved: ${cfg.githubTokenMasked} (leave blank to keep)` : 'ghp_... or github_pat_...';
+
+      $('gd-folder').value = cfg.gdriveFolderName || 'AntigravitySync';
+      $('gd-client-id').value = cfg.gdriveClientId || '';
+      $('gd-client-secret').value = '';
+      $('gd-client-secret').placeholder = cfg.hasGdriveClientSecret ? 'Saved (leave blank to keep)' : 'Optional';
+      $('gd-refresh').value = '';
+      $('gd-badge').className = 'pill ' + (cfg.gdriveConnected ? 'ok' : 'warn');
+      $('gd-badge').textContent = cfg.gdriveConnected ? (cfg.gdriveHasRefreshToken ? 'Connected (auto-refresh)' : 'Connected') : 'Not connected';
+      $('btn-gd-disconnect').style.display = cfg.gdriveConnected ? 'inline-flex' : 'none';
+
+      $('file-sync-dir').value = cfg.fileSyncDir || '';
+      $('device-name').value = cfg.deviceName || '';
+      $('app-data-dir').value = cfg.appDataDir || '';
+      $('def-proj-hint').textContent = cfg.defaultProjectsDir || '~/.gemini/config/projects';
+      $('sync-chats').checked = !!cfg.syncChats;
+      $('skip-logs').checked = !!cfg.skipSystemLogs;
+      $('sync-files').checked = !!cfg.syncFiles;
+      $('inc-def-proj').checked = !!cfg.includeDefaultProjects;
+      $('sync-reg').checked = cfg.syncProjectRegistry !== false;
+      $('prop-del').checked = !!cfg.propagateDeletes;
+      $('chat-conflict-mode').value = cfg.chatConflictMode || 'ask';
+      $('conflict-policy').value = cfg.conflictPolicy || 'newest';
+      $('max-mb').value = String(cfg.maxFileSizeMb || 25);
+      $('chat-max-age').value = String(cfg.chatMaxAgeDays || 0);
+      $('skip-legacy-pb').checked = !!cfg.skipLegacyPbChats;
+      excludedChatIds = Array.isArray(cfg.excludedChatIds) ? [...cfg.excludedChatIds] : [];
+      $('watch-sync').checked = !!cfg.watchSyncEnabled;
+      $('watch-debounce').value = String(cfg.watchDebounceSeconds || 15);
+      $('auto-sync').checked = !!cfg.autoSyncEnabled;
+      $('auto-interval').value = String(cfg.autoSyncIntervalMinutes || 15);
+      $('lan-enabled').checked = !!cfg.lanSyncEnabled;
+      $('lan-port').value = String(cfg.lanSyncPort || 45171);
+      const lanInfo = status && status.lanInfo;
+      $('lan-url-display').value = (lanInfo && lanInfo.primaryUrl) ? lanInfo.primaryUrl : '';
+      $('lan-url-display').placeholder = cfg.lanSyncEnabled ? 'Detecting Wi-Fi IP...' : 'Enable LAN Fast-Sync & Save';
+      if (!$('lan-secret-display').dataset.revealed) {
+        $('lan-secret-display').value = cfg.hasLanSyncSecret ? (cfg.lanSyncSecretMasked || '••••••••') : '';
+      }
+
+      renderParents();
+      renderMappings();
+      if (status && Array.isArray(status.logs)) {
+        logLines = status.logs.slice();
+        renderTransfers();
+      }
+    }
+
+    function collectConfig() {
+      readInlineMappings();
+      const p = {
+        provider: activeTab,
+        deviceName: $('device-name').value.trim(),
+        appDataDir: $('app-data-dir').value.trim(),
+        syncChats: $('sync-chats').checked,
+        skipSystemLogs: $('skip-logs').checked,
+        syncFiles: $('sync-files').checked,
+        includeDefaultProjects: $('inc-def-proj').checked,
+        syncProjectRegistry: $('sync-reg').checked,
+        propagateDeletes: $('prop-del').checked,
+        chatConflictMode: $('chat-conflict-mode').value,
+        conflictPolicy: $('conflict-policy').value,
+        maxFileSizeMb: Number($('max-mb').value) || 25,
+        chatMaxAgeDays: Number($('chat-max-age').value) || 0,
+        skipLegacyPbChats: $('skip-legacy-pb').checked,
+        excludedChatIds: [...excludedChatIds],
+        watchSyncEnabled: $('watch-sync').checked,
+        watchDebounceSeconds: Number($('watch-debounce').value) || 15,
+        autoSyncEnabled: $('auto-sync').checked,
+        autoSyncIntervalMinutes: Number($('auto-interval').value) || 15,
+        lanSyncEnabled: $('lan-enabled').checked,
+        lanSyncPort: Number($('lan-port').value) || 45171,
+        githubRepo: $('gh-repo').value.trim(),
+        githubBranch: $('gh-branch').value.trim() || 'main',
+        githubBasePath: $('gh-base').value.trim(),
+        gdriveFolderName: $('gd-folder').value.trim() || 'AntigravitySync',
+        gdriveClientId: $('gd-client-id').value.trim(),
+        fileSyncDir: $('file-sync-dir').value.trim(),
+        projectParentDirs: parentDirs,
+        projectMappings: mappings
+      };
+      if ($('gh-token').value.trim()) p.githubToken = $('gh-token').value.trim();
+      if ($('gd-client-secret').value.trim()) p.gdriveClientSecret = $('gd-client-secret').value.trim();
+      if ($('gd-refresh').value.trim()) p.gdriveRefreshToken = $('gd-refresh').value.trim();
+      return p;
+    }
+
+    function cleanPathInput(raw) {
+      return String(raw || '').trim().replace(/^["']+|["']+$/g, '').trim();
+    }
+
+    async function api(url, opts) {
+      const r = await fetch(url, opts);
+      let data;
+      try { data = await r.json(); } catch { data = { ok: false, error: `HTTP ${r.status}` }; }
+      if (!r.ok && data && data.ok !== false) data.ok = false;
+      return data;
+    }
+
+    async function loadAll() {
+      const data = await api('/api/status');
+      if (data.ok) {
+        populate(data.config, data.status);
+        if (data.status && data.status.pendingConflict) {
+          openConflictModal(data.status.pendingConflict);
+        }
+      }
+      if (activeNav === 'health') loadHealthAndBackups();
+    }
+
+    /* ---- Storage Health, Selective Sync & Backups ---- */
+    async function loadHealthAndBackups() {
+      const [h, b] = await Promise.all([api('/api/health'), api('/api/backups')]);
+      if (h && h.ok) latestHealth = h;
+      if (b && b.ok) latestBackups = b;
+      renderHealth();
+      renderBackups();
+    }
+
+    function renderHealth() {
+      if (!latestHealth || !latestHealth.summary) return;
+      const s = latestHealth.summary;
+      $('hl-stat-chats').textContent = `${s.chatCount || 0} (${s.dbChatCount || 0} db)`;
+      $('hl-stat-size').textContent = fmtBytes(s.totalChatBytes || 0);
+      $('hl-stat-deltas').textContent = s.totalDeltaCount ? `${s.totalDeltaCount} (${fmtBytes(s.totalDeltaBytes)})` : '0 (Clean)';
+      $('hl-stat-backups').textContent = `${s.backupCount || 0} (${fmtBytes(s.backupBytes || 0)})`;
+      $('hl-headline').textContent = s.totalDeltaCount > 0
+        ? `${s.totalDeltaCount} delta packet(s) ready to compact across your chats`
+        : `Healthy — ${s.chatCount || 0} chats tracked, 0 pending delta chains`;
+      const badge = $('badge-health');
+      const count = (s.totalDeltaCount || 0) + (s.backupCount || 0);
+      badge.textContent = String(count);
+      badge.classList.toggle('hidden', count === 0);
+
+      const q = chatHealthSearch.trim().toLowerCase();
+      const chats = (latestHealth.chats || []).filter(c =>
+        !q || (c.title || '').toLowerCase().includes(q) || (c.convId || '').toLowerCase().includes(q)
+      );
+      const list = $('hl-chat-list');
+      if (!chats.length) {
+        list.innerHTML = '<div class="empty-state">No chats match this filter.</div>';
+        return;
+      }
+      list.innerHTML = chats.map(c => {
+        const isExcl = excludedChatIds.includes(c.convId);
+        const pills = [
+          `<span class="pill ${c.format === 'db' ? 'info' : ''}">${c.format.toUpperCase()}</span>`,
+          `<span>${fmtBytes(c.size)}</span>`,
+          c.stepCount ? `<span>${c.stepCount} steps</span>` : '',
+          c.deltaCount ? `<span class="pill warn">${c.deltaCount} delta(s)</span>` : '',
+          c.oversized ? `<span class="pill err">Oversized</span>` : '',
+          isExcl ? `<span class="pill warn">Excluded</span>` : ''
+        ].filter(Boolean).join('');
+        return `<div class="item-row${isExcl ? ' muted' : ''}">
+          <div class="item-main">
+            <div class="item-title" title="${esc(c.convId)}">${esc(c.title || c.convId)}</div>
+            <div class="item-sub">${pills}</div>
+          </div>
+          <div class="item-acts">
+            ${c.deltaCount > 0 ? `<button type="button" class="btn btn-sm btn-tonal" data-compact-chat="${esc(c.convId)}">Compact</button>` : ''}
+            <button type="button" class="btn btn-sm ${isExcl ? 'btn-primary' : ''}" data-toggle-excl="${esc(c.convId)}">${isExcl ? 'Include' : 'Exclude'}</button>
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    function renderBackups() {
+      const list = $('bk-list');
+      if (!latestBackups || !Array.isArray(latestBackups.items)) {
+        list.innerHTML = '<div class="empty-state">No conflict backups or trashed files yet.</div>';
+        return;
+      }
+      const items = latestBackups.items.filter(it => backupFilter === 'all' || it.kind === backupFilter);
+      $('bk-sub').textContent = latestBackups.totalCount
+        ? `${latestBackups.totalCount} backup(s) (${fmtBytes(latestBackups.totalBytes)}) stored safely under conflicts/ & .sync-trash/.`
+        : 'No backups stored right now.';
+      if (!items.length) {
+        list.innerHTML = '<div class="empty-state">No backups match this filter.</div>';
+        return;
+      }
+      list.innerHTML = items.map(it => {
+        const badge = it.kind === 'conflict' ? '<span class="pill warn">Conflict</span>' : '<span class="pill">Trash</span>';
+        const dt = it.mtimeMs ? new Date(it.mtimeMs).toLocaleString() : it.timestamp;
+        return `<div class="item-row">
+          <div class="item-main">
+            <div class="item-title" title="${esc(it.key)}">${esc(it.title || it.key)}</div>
+            <div class="item-sub">${badge}<span>${esc(fmtBytes(it.size))}</span><span>${esc(dt)}</span></div>
+          </div>
+          <div class="item-acts">
+            <button type="button" class="btn btn-sm btn-primary" data-restore-bk="${esc(it.id)}">Restore</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-del-bk="${esc(it.id)}" title="Delete backup">×</button>
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    /* ---- Interactive Chat Conflict Resolver ---- */
+    let activeConflictData = null;
+    let activeConflictMode = 'merge_both';
+
+    function fmtShortTime(ms) {
+      if (!ms) return '';
+      try { return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); } catch { return ''; }
+    }
+
+    function renderConflictMessages(listEl, messages, side) {
+      if (!messages || !messages.length) {
+        listEl.innerHTML = `<div style="font-size:12px;color:var(--text-dim);padding:8px">No new diverging messages on this side.</div>`;
+        return;
+      }
+      listEl.innerHTML = messages.map((m, idx) => {
+        const roleLabel = m.role === 'user' ? 'You' : (m.role === 'tool' ? 'Tool' : 'Assistant');
+        const roleCls = m.role === 'user' ? 'pill info' : (m.role === 'tool' ? 'pill' : 'pill ok');
+        const t = fmtShortTime(m.timestampMs);
+        const stepBadge = m.stepCount > 1 ? `<span>${m.stepCount} steps</span>` : '';
+        return `<label class="cf-msg" data-cf-card="${side}-${idx}">
+          <input type="checkbox" checked data-cf-side="${side}" data-cf-idx="${idx}" />
+          <div class="cf-msg-body">
+            <div class="cf-msg-meta">
+              <span class="${roleCls}">${roleLabel}</span>
+              ${t ? `<span>${esc(t)}</span>` : ''}
+              ${stepBadge}
+            </div>
+            <div class="cf-msg-text">${esc(m.text || '(Message)')}</div>
+          </div>
+        </label>`;
+      }).join('');
+    }
+
+    function updateConflictApplyButton() {
+      const btn = $('cf-btn-apply');
+      if (!activeConflictData) return;
+      const lSide = activeConflictData.localSide || 'PC';
+      const rSide = activeConflictData.remoteSide || 'Android';
+      const primarySide = activeConflictData.primarySide || 'PC';
+      const lTag = lSide === primarySide ? `${lSide} (Main)` : lSide;
+      const rTag = rSide === primarySide ? `${rSide} (Main)` : rSide;
+      if (activeConflictMode === 'merge_both') {
+        btn.textContent = `Apply: Merge Both (${lSide} + ${rSide})`;
+      } else if (activeConflictMode === 'keep_local') {
+        btn.textContent = `Apply: Keep ${lTag} Version`;
+      } else if (activeConflictMode === 'keep_remote') {
+        btn.textContent = `Apply: Keep ${rTag} Version`;
+      } else {
+        const lChecked = document.querySelectorAll('#cf-local-list input[type="checkbox"]:checked').length;
+        const rChecked = document.querySelectorAll('#cf-remote-list input[type="checkbox"]:checked').length;
+        btn.textContent = `Apply Selected (${lChecked} ${lSide} + ${rChecked} ${rSide})`;
+      }
+      document.querySelectorAll('[data-cf-mode]').forEach(el => {
+        el.classList.toggle('active', el.dataset.cfMode === activeConflictMode);
+      });
+      const applyAllWrap = $('cf-apply-all-wrap');
+      const applyAllCb = $('cf-apply-all');
+      if (applyAllWrap && applyAllCb) {
+        const isCustom = activeConflictMode === 'custom_messages';
+        applyAllWrap.classList.toggle('disabled', isCustom);
+        if (isCustom) applyAllCb.checked = false;
+      }
+    }
+
+    function setConflictSideChecked(side, checked) {
+      document.querySelectorAll(`#cf-${side}-list input[type="checkbox"]`).forEach(cb => {
+        cb.checked = checked;
+        const card = cb.closest('.cf-msg');
+        if (card) card.classList.toggle('unchecked', !checked);
+      });
+    }
+
+    function selectConflictMode(mode) {
+      if (!activeConflictData) return;
+      if (mode === 'merge_both' && activeConflictData.canMergeBoth === false) return;
+      if (mode === 'custom_messages' && activeConflictData.canPickMessages === false) return;
+      activeConflictMode = mode;
+      if (mode === 'merge_both') {
+        setConflictSideChecked('local', true);
+        setConflictSideChecked('remote', true);
+      } else if (mode === 'keep_local') {
+        setConflictSideChecked('local', true);
+        setConflictSideChecked('remote', false);
+      } else if (mode === 'keep_remote') {
+        setConflictSideChecked('local', false);
+        setConflictSideChecked('remote', true);
+      }
+      updateConflictApplyButton();
+    }
+
+    function fmtDateTime(ms) {
+      if (!ms) return 'Unknown time';
+      try { return new Date(ms).toLocaleString(); } catch { return ''; }
+    }
+
+    function openConflictModal(data) {
+      if (!data) return;
+      if (activeConflictData && activeConflictData.conflictId && activeConflictData.conflictId === data.conflictId
+          && $('conflict-backdrop').classList.contains('open')) {
+        return;
+      }
+      activeConflictData = data;
+      const lSide = data.localSide || 'PC';
+      const rSide = data.remoteSide || 'Android';
+      const primarySide = data.primarySide || 'PC';
+      const lIcon = lSide === 'Android' ? '📱' : '💻';
+      const rIcon = rSide === 'Android' ? '📱' : '💻';
+      const lMainBadge = lSide === primarySide ? ' (Main)' : '';
+      const rMainBadge = rSide === primarySide ? ' (Main)' : '';
+      const canMergeBoth = data.canMergeBoth !== false;
+      const canPickMessages = data.canPickMessages !== false;
+      const diffType = data.diffType || 'diverged';
+
+      $('cf-title').textContent = `Chat Conflict: ${data.title || data.conversationId || data.key}`;
+      if (diffType === 'legacy_pb') {
+        $('cf-subtitle').textContent = `Legacy chat file differs between ${lSide} (${data.localDeviceName || lSide}) and ${rSide} (${data.remoteDeviceName || rSide}). ${primarySide} is set as Main; the other copy is backed up.`;
+      } else if (diffType === 'remote_behind') {
+        $('cf-subtitle').textContent = `${rSide} has fewer messages (${data.remoteSteps || 0} vs ${data.localSteps || 0} steps) than ${lSide}. ${primarySide} is Main and protected — confirm which version to keep.`;
+      } else if (diffType === 'remote_different') {
+        $('cf-subtitle').textContent = `Chat database differs between ${lSide} (${data.localDeviceName || lSide}) and ${rSide} (${data.remoteDeviceName || rSide}). Choose which side to keep (the other copy is backed up).`;
+      } else {
+        $('cf-subtitle').textContent = `Both ${lSide} (${data.localDeviceName || lSide}) and ${rSide} (${data.remoteDeviceName || rSide}) added different messages after step ${data.commonPrefix || 0}. Choose which version or messages to keep.`;
+      }
+
+      $('cf-lbl-local').textContent = `${lIcon} Keep ${lSide} Version${lMainBadge}`;
+      $('cf-lbl-remote').textContent = `${rIcon} Keep ${rSide} Version${rMainBadge}`;
+      if (diffType === 'legacy_pb') {
+        $('cf-sub-local').textContent = `${fmtBytes(data.localSize || 0)} • ${fmtDateTime(data.localMtimeMs)}`;
+        $('cf-sub-remote').textContent = `${fmtBytes(data.remoteSize || 0)} • ${fmtDateTime(data.remoteMtimeMs)}`;
+      } else {
+        $('cf-sub-local').textContent = `${data.localSteps || 0} total steps (+${data.localAddedSteps || 0} new on ${lSide})`;
+        $('cf-sub-remote').textContent = `${data.remoteSteps || 0} total steps (+${data.remoteAddedSteps || 0} new on ${rSide})`;
+      }
+
+      $('cf-preset-merge').style.display = canMergeBoth ? '' : 'none';
+      $('cf-preset-custom').style.display = canPickMessages ? '' : 'none';
+      $('cf-cols').style.display = canPickMessages ? '' : 'none';
+
+      const sumBox = $('cf-file-summary');
+      if (!canPickMessages) {
+        sumBox.style.display = 'grid';
+        sumBox.innerHTML = `
+          <div class="cf-summary-card">
+            <strong>${lIcon} ${esc(lSide)}${esc(lMainBadge)} — ${esc(data.localDeviceName || lSide)}</strong>
+            <div>${diffType === 'legacy_pb' ? `File size: ${esc(fmtBytes(data.localSize || 0))}` : `Total steps: ${esc(data.localSteps || 0)}`}</div>
+            <div style="color:var(--text-dim)">Modified: ${esc(fmtDateTime(data.localMtimeMs))}</div>
+          </div>
+          <div class="cf-summary-card">
+            <strong>${rIcon} ${esc(rSide)}${esc(rMainBadge)} — ${esc(data.remoteDeviceName || rSide)}</strong>
+            <div>${diffType === 'legacy_pb' ? `File size: ${esc(fmtBytes(data.remoteSize || 0))}` : `Total steps: ${esc(data.remoteSteps || 0)}`}</div>
+            <div style="color:var(--text-dim)">Modified: ${esc(fmtDateTime(data.remoteMtimeMs))}</div>
+          </div>`;
+      } else {
+        sumBox.style.display = 'none';
+        sumBox.innerHTML = '';
+        $('cf-col-local-title').textContent = `${lIcon} ${lSide}${lMainBadge} (${data.localDeviceName || lSide}) • ${(data.localMessages || []).length} msg(s)`;
+        $('cf-col-remote-title').textContent = `${rIcon} ${rSide}${rMainBadge} (${data.remoteDeviceName || rSide}) • ${(data.remoteMessages || []).length} msg(s)`;
+        renderConflictMessages($('cf-local-list'), data.localMessages || [], 'local');
+        renderConflictMessages($('cf-remote-list'), data.remoteMessages || [], 'remote');
+      }
+
+      if ($('cf-apply-all')) $('cf-apply-all').checked = false;
+      const initialMode = data.defaultChoice || (canMergeBoth ? 'merge_both' : 'keep_local');
+      selectConflictMode(initialMode);
+      $('cf-btn-apply').disabled = false;
+      $('cf-btn-skip').disabled = false;
+      $('conflict-backdrop').classList.add('open');
+    }
+
+    function closeConflictModal() {
+      $('conflict-backdrop').classList.remove('open');
+      activeConflictData = null;
+    }
+
+    async function submitConflictDecision(forcedChoice) {
+      if (!activeConflictData) return;
+      const choice = forcedChoice || activeConflictMode;
+      const applyToAll = Boolean($('cf-apply-all') && $('cf-apply-all').checked && choice !== 'custom_messages');
+      const selectedLocalStepIdxs = [];
+      const selectedRemoteStepIdxs = [];
+      if (choice === 'custom_messages') {
+        const lMsgs = activeConflictData.localMessages || [];
+        const rMsgs = activeConflictData.remoteMessages || [];
+        document.querySelectorAll('#cf-local-list input[type="checkbox"]:checked').forEach(cb => {
+          const m = lMsgs[Number(cb.dataset.cfIdx)];
+          if (m && Array.isArray(m.stepIdxs)) selectedLocalStepIdxs.push(...m.stepIdxs);
+        });
+        document.querySelectorAll('#cf-remote-list input[type="checkbox"]:checked').forEach(cb => {
+          const m = rMsgs[Number(cb.dataset.cfIdx)];
+          if (m && Array.isArray(m.stepIdxs)) selectedRemoteStepIdxs.push(...m.stepIdxs);
+        });
+      }
+      $('cf-btn-apply').disabled = true;
+      $('cf-btn-skip').disabled = true;
+      const cid = activeConflictData.conflictId;
+      closeConflictModal();
+      await api('/api/conflict/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conflictId: cid, choice, applyToAll, selectedLocalStepIdxs, selectedRemoteStepIdxs })
+      });
+    }
+
+    document.querySelectorAll('[data-cf-mode]').forEach(btn => {
+      btn.addEventListener('click', () => selectConflictMode(btn.dataset.cfMode));
+    });
+    ['cf-local-list', 'cf-remote-list'].forEach(listId => {
+      $(listId).addEventListener('change', e => {
+        if (e.target && e.target.type === 'checkbox') {
+          const card = e.target.closest('.cf-msg');
+          if (card) card.classList.toggle('unchecked', !e.target.checked);
+          activeConflictMode = 'custom_messages';
+          updateConflictApplyButton();
+        }
+      });
+    });
+    $('cf-sel-all-local').addEventListener('click', () => { setConflictSideChecked('local', true); activeConflictMode = 'custom_messages'; updateConflictApplyButton(); });
+    $('cf-sel-none-local').addEventListener('click', () => { setConflictSideChecked('local', false); activeConflictMode = 'custom_messages'; updateConflictApplyButton(); });
+    $('cf-sel-all-remote').addEventListener('click', () => { setConflictSideChecked('remote', true); activeConflictMode = 'custom_messages'; updateConflictApplyButton(); });
+    $('cf-sel-none-remote').addEventListener('click', () => { setConflictSideChecked('remote', false); activeConflictMode = 'custom_messages'; updateConflictApplyButton(); });
+    $('cf-btn-skip').addEventListener('click', () => submitConflictDecision('skip'));
+    $('cf-btn-apply').addEventListener('click', () => submitConflictDecision());
+
+    async function saveConfig(silent) {
+      const res = await api('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(collectConfig())
+      });
+      if (res.ok) {
+        populate(res.config, res.status);
+        if (!silent) setBanner('ok', 'Settings saved.');
+        return true;
+      }
+      setBanner('err', esc(res.error || 'Failed to save'));
+      return false;
+    }
+
+    /* ---- Event Wiring ---- */
+    $('btn-save').addEventListener('click', async () => { if (await saveConfig(false)) closeSettings(); });
+    $('btn-save-sync').addEventListener('click', async () => {
+      if (!(await saveConfig(true))) return;
+      closeSettings();
+      runGlobalAction('sync');
+    });
+    $('btn-bt-close').addEventListener('click', () => setBanner('', ''));
+    $('btn-bt-log').addEventListener('click', () => {
+      const open = $('bt-log').classList.toggle('open');
+      $('btn-bt-log').textContent = open ? 'Logs ▾' : 'Logs ▴';
+    });
+
+    async function cancelActiveSync() {
+      $('btn-cancel-sync').disabled = true;
+      $('tx-btn-stop').disabled = true;
+      await api('/api/sync/cancel', { method: 'POST' });
+      setBanner('info', 'Stopping sync after current request...');
+    }
+    $('btn-cancel-sync').addEventListener('click', cancelActiveSync);
+    $('tx-btn-stop').addEventListener('click', cancelActiveSync);
+
+    $('btn-browse-parent').addEventListener('click', async () => {
+      try {
+        const r = await api('/api/pick-folder', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'Select Parent Folder Containing Projects' }) });
+        if (!r.ok) { if (!r.cancelled) setBanner('err', esc(r.error || 'Could not open folder browser')); return; }
+        if (r.path) {
+          if (!parentDirs.includes(r.path)) parentDirs.push(r.path);
+          renderParents();
+          if (!(await saveConfig(true))) return;
+          const disc = await api('/api/projects/discover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: r.path }) });
+          if (disc.ok) { populate(disc.config, disc.status); setBanner('ok', esc(disc.message)); }
+          else setBanner('err', esc(disc.error || 'Discovery failed'));
+        }
+      } catch (e) { setBanner('err', esc(e.message)); }
+    });
+
+    async function handleAddParentFolder() {
+      const p = cleanPathInput($('new-parent-path').value);
+      if (!p) return setBanner('err', 'Enter a parent folder path first.');
+      if (!parentDirs.includes(p)) parentDirs.push(p);
+      $('new-parent-path').value = '';
+      renderParents();
+      try {
+        if (!(await saveConfig(true))) return;
+        const disc = await api('/api/projects/discover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: p }) });
+        if (disc.ok) { populate(disc.config, disc.status); setBanner('ok', `Added folder: ${esc(p)} — ${esc(disc.message)}`); }
+        else setBanner('err', esc(disc.error || 'Saved folder, but discovery failed'));
+      } catch (e) { setBanner('err', esc(e.message)); }
+    }
+    $('btn-add-parent').addEventListener('click', handleAddParentFolder);
+    $('new-parent-path').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); handleAddParentFolder(); } });
+
+    $('btn-browse-project').addEventListener('click', async () => {
+      try {
+        const r = await api('/api/pick-folder', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'Select Project Folder' }) });
+        if (!r.ok) { if (!r.cancelled) setBanner('err', esc(r.error || 'Could not open folder browser')); return; }
+        if (r.path) {
+          $('new-map-path').value = r.path;
+          if (!$('new-map-name').value.trim() && r.name) $('new-map-name').value = r.name;
+          if (r.githubRepo) {
+            $('new-map-repo').value = r.githubRepo;
+            $('new-map-branch').value = r.githubBranch || 'main';
+            setBanner('ok', `Detected GitHub remote: ${esc(r.githubRepo)} (${esc(r.githubBranch || 'main')})`);
+          }
+        }
+      } catch (e) { setBanner('err', esc(e.message)); }
+    });
+
+    $('btn-browse-sync-dir').addEventListener('click', async () => {
+      const r = await api('/api/pick-folder', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'Select Shared Sync Folder' }) });
+      if (r.ok && r.path) { $('file-sync-dir').value = r.path; saveConfig(true); }
+      else if (!r.cancelled && r.error) setBanner('err', esc(r.error));
+    });
+
+    $('btn-add-map').addEventListener('click', async () => {
+      readInlineMappings();
+      const name = $('new-map-name').value.trim();
+      const localPath = cleanPathInput($('new-map-path').value);
+      const githubRepo = $('new-map-repo').value.trim();
+      const githubBranch = $('new-map-branch').value.trim() || 'main';
+      if (!name || (!localPath && !githubRepo)) return setBanner('err', 'Enter a Project Name and Local Folder Path (or GitHub Repo).');
+      mappings = mappings.filter(m => m.name !== name);
+      mappings.push({ name, localPath, enabled: true, githubRepo, githubBranch, githubBasePath: '', syncDirection: 'bidirectional' });
+      $('new-map-name').value = '';
+      $('new-map-path').value = '';
+      $('new-map-repo').value = '';
+      $('new-map-branch').value = 'main';
+      closeAddProj();
+      renderMappings();
+      await saveConfig(false);
+    });
+
+    $('btn-gd-disconnect').addEventListener('click', async () => {
+      const r = await api('/api/gdrive/disconnect', { method: 'POST' });
+      if (r.ok) { await loadAll(); setBanner('info', 'Disconnected Google Drive.'); }
+    });
+
+    async function doExport() {
+      if (!(await saveConfig(true))) return;
+      setBanner('info', 'Building .agysync.zip archive...');
+      window.location.href = '/api/file/export';
+      setTimeout(() => { loadAll(); setBanner('ok', 'Archive download started.'); }, 1200);
+    }
+    $('btn-export').addEventListener('click', doExport);
+    $('btn-export-quick').addEventListener('click', doExport);
+
+    async function uploadImportFile(file) {
+      if (!file) return;
+      if (!(await saveConfig(true))) return;
+      setBusy(true);
+      setBanner('info', `Importing ${esc(file.name)}...`, 35);
+      try {
+        const buf = await file.arrayBuffer();
+        const res = await api('/api/file/import', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: buf });
+        setBanner(res.ok ? 'ok' : 'err', esc(res.message || res.error || 'Done'));
+      } catch (e) { setBanner('err', esc(e.message)); }
+      finally { setBusy(false); loadAll(); }
+    }
+    $('file-import-input').addEventListener('change', e => {
+      if (e.target.files && e.target.files[0]) uploadImportFile(e.target.files[0]);
+      e.target.value = '';
+    });
+
+    const dz = $('dropzone');
+    dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('over'); });
+    dz.addEventListener('dragleave', () => dz.classList.remove('over'));
+    dz.addEventListener('drop', e => {
+      e.preventDefault(); dz.classList.remove('over');
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) uploadImportFile(e.dataTransfer.files[0]);
+    });
+    dz.addEventListener('click', () => $('file-import-input').click());
+
+    async function runGlobalAction(act) {
+      if (!(await saveConfig(true))) return;
+      setBusy(true);
+      $('btn-cancel-sync').disabled = false;
+      $('tx-btn-stop').disabled = false;
+      try {
+        if (act === 'discover') {
+          setBanner('info', 'Scanning Antigravity workspaces, parent folders, and .git remotes...');
+          const r = await api('/api/projects/discover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+          if (r.ok && r.config) populate(r.config, r.status);
+          setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
+        } else if (act === 'test') {
+          setBanner('info', `Testing ${esc(activeTab)} connection...`);
+          const r = await api('/api/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: activeTab }) });
+          setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
+        } else if (act === 'gd-auth') {
+          setBanner('info', 'Complete Google Sign-In in the browser window that just opened...');
+          const r = await api('/api/gdrive/auth', { method: 'POST' });
+          setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
+        } else {
+          const dryRun = act === 'preview';
+          const direction = (act === 'push' || act === 'pull') ? act : 'bidirectional';
+          setBanner('info', dryRun ? 'Computing dry-run preview...' : `Running ${direction} sync across Chats & all projects...`, 15);
+          const r = await api('/api/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ direction, dryRun }) });
+          const lines = [`<strong>${esc(r.message || r.error || 'Done')}</strong>`];
+          if (Array.isArray(r.projectResults) && r.projectResults.length) {
+            for (const pr of r.projectResults) lines.push(`• ${esc(pr.message || pr.name)}`);
+          }
+          if (!dryRun && r.chatsChanged) lines.push('Refresh Antigravity if newly pulled chats do not appear immediately.');
+          setBanner(r.ok ? (dryRun ? 'info' : 'ok') : 'err', lines.join('<br>'));
+        }
+      } catch (e) { setBanner('err', esc(e.message)); }
+      finally { setBusy(false); loadAll(); }
+    }
+    document.querySelectorAll('[data-act]').forEach(btn => btn.addEventListener('click', () => runGlobalAction(btn.dataset.act)));
+
+    /* ---- Health, Selective Chats, Backups & LAN Event Wiring ---- */
+    $('btn-hl-refresh').addEventListener('click', loadHealthAndBackups);
+    $('hl-chat-search').addEventListener('input', e => { chatHealthSearch = e.target.value || ''; renderHealth(); });
+    $('btn-hl-compact').addEventListener('click', async () => {
+      if (busy) return;
+      setBusy(true);
+      setBanner('info', 'Compacting remote delta chains and pruning old blobs...', 25);
+      try {
+        const r = await api('/api/health/compact', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error || 'Done'));
+      } catch (e) { setBanner('err', esc(e.message)); }
+      finally { setBusy(false); await loadAll(); await loadHealthAndBackups(); }
+    });
+    $('hl-chat-list').addEventListener('click', async e => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      if (btn.dataset.toggleExcl) {
+        const cid = btn.dataset.toggleExcl;
+        if (excludedChatIds.includes(cid)) excludedChatIds = excludedChatIds.filter(x => x !== cid);
+        else excludedChatIds.push(cid);
+        await saveConfig(true);
+        await loadHealthAndBackups();
+        setBanner('info', excludedChatIds.includes(cid) ? `Excluded chat ${esc(cid.slice(0, 8))} from sync.` : `Included chat ${esc(cid.slice(0, 8))} in sync.`);
+      } else if (btn.dataset.compactChat) {
+        if (busy) return;
+        setBusy(true);
+        setBanner('info', `Compacting chat ${esc(btn.dataset.compactChat.slice(0, 8))}...`, 30);
+        try {
+          const r = await api('/api/health/compact', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ convId: btn.dataset.compactChat }) });
+          setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error || 'Done'));
+        } catch (err) { setBanner('err', esc(err.message)); }
+        finally { setBusy(false); await loadAll(); await loadHealthAndBackups(); }
+      }
+    });
+    document.querySelectorAll('[data-bfilter]').forEach(btn => btn.addEventListener('click', () => {
+      backupFilter = btn.dataset.bfilter;
+      document.querySelectorAll('[data-bfilter]').forEach(b => b.classList.toggle('selected', b.dataset.bfilter === backupFilter));
+      renderBackups();
+    }));
+    $('btn-bk-clear').addEventListener('click', async () => {
+      if (!confirm('Permanently delete all local conflict backups and trashed files?')) return;
+      const r = await api('/api/backups/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'all' }) });
+      setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error || 'Done'));
+      loadHealthAndBackups();
+    });
+    $('bk-list').addEventListener('click', async e => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      if (btn.dataset.restoreBk) {
+        if (!confirm('Restore this backup? Your current copy will be saved in conflicts/ first.')) return;
+        const r = await api('/api/backups/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: btn.dataset.restoreBk }) });
+        setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error || 'Done'));
+        loadHealthAndBackups();
+      } else if (btn.dataset.delBk) {
+        const r = await api('/api/backups/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: btn.dataset.delBk }) });
+        setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error || 'Done'));
+        loadHealthAndBackups();
+      }
+    });
+    $('btn-copy-lan-url').addEventListener('click', async () => {
+      const v = $('lan-url-display').value.trim();
+      if (!v) return setBanner('err', 'Enable LAN Fast-Sync and click Save Settings first.');
+      try { await navigator.clipboard.writeText(v); setBanner('ok', `Copied LAN URL: ${esc(v)}`); } catch { setBanner('info', `LAN URL: ${esc(v)}`); }
+    });
+    $('btn-reveal-lan-secret').addEventListener('click', async () => {
+      const r = await api('/api/lan/reveal', { method: 'POST' });
+      if (r.ok && r.secret) {
+        $('lan-secret-display').value = r.secret;
+        $('lan-secret-display').dataset.revealed = '1';
+        try { await navigator.clipboard.writeText(r.secret); setBanner('ok', 'LAN Pairing Secret revealed & copied to clipboard!'); }
+        catch { setBanner('ok', 'LAN Pairing Secret revealed — copy it into Android Settings.'); }
+      }
+    });
+    $('btn-regen-lan-secret').addEventListener('click', async () => {
+      if (!confirm('Regenerate LAN Pairing Secret? You will need to update the secret on your Android phone.')) return;
+      const r = await api('/api/lan/regenerate', { method: 'POST' });
+      if (r.ok && r.secret) {
+        $('lan-secret-display').value = r.secret;
+        $('lan-secret-display').dataset.revealed = '1';
+        setBanner('ok', 'Generated new LAN Pairing Secret.');
+      }
+    });
+
+    /* ---- Live SSE Stream ---- */
+    const es = new EventSource('/api/events');
+    es.onmessage = e => {
+      try {
+        const ev = JSON.parse(e.data);
+        if (ev.type === 'progress' && ev.data) {
+          const pct = ev.data.total > 0 ? Math.round((ev.data.current / ev.data.total) * 100) : 20;
+          setBanner('info', esc(ev.data.phase) + (ev.data.total > 0 ? ` (${ev.data.current}/${ev.data.total})` : ''), pct, ev.data.file || null);
+        } else if (ev.type === 'log' && ev.data && ev.data.line) {
+          logLines.push(ev.data.line);
+          if (logLines.length > 250) logLines.shift();
+          renderTransfers();
+        } else if (ev.type === 'hello' && ev.data && ev.data.pendingConflict) {
+          openConflictModal(ev.data.pendingConflict);
+        } else if (ev.type === 'conflict_prompt' && ev.data) {
+          openConflictModal(ev.data);
+        } else if (ev.type === 'conflict_resolved') {
+          closeConflictModal();
+        }
+      } catch {}
+    };
+
+    loadAll();
+  </script>
+</body>
+</html>

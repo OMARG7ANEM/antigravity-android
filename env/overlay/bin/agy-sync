@@ -1,0 +1,98 @@
+#!/data/user/0/com.agy/files/usr/bin/bash
+# agy-sync - Trigger Antigravity Android Sync (GitHub / Google Drive / File)
+# via the local SystemGatewayServer (127.0.0.1:45160 or 45161 in dev builds).
+set -euo pipefail
+
+GATEWAY_PORT="45160"
+if [ -f "${HOME:-/data/user/0/com.agy/files}/logs/gateway.port" ]; then
+    p="$(cat "${HOME:-/data/user/0/com.agy/files}/logs/gateway.port" 2>/dev/null || true)"
+    if [[ "$p" =~ ^[0-9]+$ ]]; then GATEWAY_PORT="$p"; fi
+elif [[ "${HOME:-}" == *"com.agy.dev"* ]]; then
+    GATEWAY_PORT="45161"
+fi
+
+GATEWAY_URL="${AGY_GATEWAY_URL:-http://127.0.0.1:${GATEWAY_PORT}/gateway}"
+
+usage() {
+    cat <<'EOF'
+Usage: agy-sync <command> [options]
+
+Commands:
+  status                         Show current sync status & recent logs
+  config                         Print sanitized sync configuration
+  discover                       Scan project folders & auto-detect GitHub repos
+  sync [--dry-run] [--project P] Sync chats + ALL project repos (or one project)
+  push [--dry-run] [--project P] Push local chats & project repos
+  pull [--dry-run] [--project P] Pull remote chats & project repos
+  export <out.agysync.zip>       Export portable .agysync.zip archive
+  import <in.agysync.zip>        Import & merge portable .agysync.zip archive
+EOF
+}
+
+post_gateway() {
+    local json_body="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsS -X POST "$GATEWAY_URL" -H "Content-Type: application/json" -d "$json_body"
+        echo
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$GATEWAY_URL" "$json_body" <<'PY'
+import sys, urllib.request
+req = urllib.request.Request(sys.argv[1], data=sys.argv[2].encode('utf-8'), headers={'Content-Type': 'application/json'})
+with urllib.request.urlopen(req, timeout=180) as r:
+    print(r.read().decode('utf-8'))
+PY
+    else
+        echo '{"ok":false,"error":"Neither curl nor python3 is installed (run pkg install curl)"}' >&2
+        exit 1
+    fi
+}
+
+CMD="${1:-status}"
+shift || true
+
+case "$CMD" in
+    status)
+        post_gateway '{"command":"sync_status","payload":{}}'
+        ;;
+    config)
+        post_gateway '{"command":"sync_config","payload":{}}'
+        ;;
+    discover)
+        post_gateway '{"command":"sync_discover","payload":{}}'
+        ;;
+    sync|push|pull)
+        DIR="$CMD"
+        [ "$DIR" = "sync" ] && DIR="bidirectional"
+        DRY="false"
+        PROJ=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --dry-run) DRY="true"; shift ;;
+                --project) PROJ="${2:-}"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        PROJ_ESC="$(printf '%s' "$PROJ" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+        post_gateway "{\"command\":\"sync_run\",\"payload\":{\"direction\":\"$DIR\",\"dryRun\":$DRY,\"project\":\"$PROJ_ESC\"}}"
+        ;;
+    export)
+        TARGET="${1:-}"
+        [ -n "$TARGET" ] || { usage >&2; exit 2; }
+        ESCAPED="$(printf '%s' "$TARGET" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+        post_gateway "{\"command\":\"sync_export\",\"payload\":{\"path\":\"$ESCAPED\"}}"
+        ;;
+    import)
+        TARGET="${1:-}"
+        [ -n "$TARGET" ] || { usage >&2; exit 2; }
+        ESCAPED="$(printf '%s' "$TARGET" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+        post_gateway "{\"command\":\"sync_import\",\"payload\":{\"path\":\"$ESCAPED\"}}"
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        echo "Unknown command: $CMD" >&2
+        usage >&2
+        exit 2
+        ;;
+esac

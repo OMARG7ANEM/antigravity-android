@@ -59,6 +59,7 @@ public final class CoreServerService extends Service {
                 this::onSupervisorTerminated);
         supervisor.start();
 
+        com.agy.sync.SyncManager.getInstance(this).rescheduleAutoSync();
         startBackgroundDaemon();
     }
 
@@ -131,6 +132,7 @@ public final class CoreServerService extends Service {
 
     @Override
     public void onDestroy() {
+        com.agy.sync.SyncManager.getInstance(this).stopAutoSync();
         stopBackgroundDaemon();
         if (gatewayServer != null) {
             gatewayServer.stop();

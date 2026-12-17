@@ -19,6 +19,7 @@ public final class GatewayDispatcher {
     private final LogRingBuffer logBuffer;
     private final com.agy.log.CommandHistory commandHistory;
     private final ExecHandler execHandler;
+    private final SyncHandler syncHandler;
 
     public GatewayDispatcher(Context context, LogRingBuffer logBuffer) {
         this.notificationHandler = new NotificationHandler(context);
@@ -29,6 +30,7 @@ public final class GatewayDispatcher {
         this.logBuffer = logBuffer;
         this.commandHistory = new com.agy.log.CommandHistory();
         this.execHandler = new ExecHandler(context, this.commandHistory, logBuffer);
+        this.syncHandler = new SyncHandler(context);
     }
 
     public JSONObject dispatch(String command, JSONObject payload) {
@@ -87,6 +89,18 @@ public final class GatewayDispatcher {
                     crashResp.put("crash", latest != null ? latest : JSONObject.NULL);
                 } catch (Exception ignored) {}
                 return crashResp;
+            case "sync_status":
+                return syncHandler.handleStatus();
+            case "sync_config":
+                return syncHandler.handleConfig(payload);
+            case "sync_run":
+                return syncHandler.handleRun(payload);
+            case "sync_discover":
+                return syncHandler.handleDiscover();
+            case "sync_export":
+                return syncHandler.handleExport(payload);
+            case "sync_import":
+                return syncHandler.handleImport(payload);
             default:
                 JSONObject err = new JSONObject();
                 try {

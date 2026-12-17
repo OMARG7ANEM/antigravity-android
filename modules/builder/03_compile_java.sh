@@ -20,12 +20,18 @@ GEN_COUNT=$(find "$GEN_DIR" -name '*.java' | wc -l)
 [ "$GEN_COUNT" -gt 0 ] || { echo "Error: no generated sources found under $GEN_DIR" >&2; exit 1; }
 
 mkdir -p "$BUILD_DIR"
-find "$SRC_DIR" "$GEN_DIR" -name '*.java' | sed 's/.*/"&"/' > "$ARG_FILE"
+if command -v cygpath >/dev/null 2>&1; then
+    find "$SRC_DIR" "$GEN_DIR" -name '*.java' | cygpath -m -f - | sed 's/.*/"&"/' > "$ARG_FILE"
+    ARG_FILE_JVM="$(cygpath -m "$ARG_FILE")"
+else
+    find "$SRC_DIR" "$GEN_DIR" -name '*.java' | sed 's/.*/"&"/' > "$ARG_FILE"
+    ARG_FILE_JVM="$ARG_FILE"
+fi
 
 javac -encoding UTF-8 -J-Dfile.encoding=UTF-8 \
     -source 1.8 -target 1.8 \
     -d "$OBJ_DIR" \
     -cp "$ANDROID_JAR" \
-    "@$BUILD_DIR/java_sources.txt"
+    "@$ARG_FILE_JVM"
 
 echo "[OK] [03_compile_java] Compiled $(find "$OBJ_DIR" -name '*.class' | wc -l) classes into $OBJ_DIR"

@@ -147,6 +147,7 @@ public class MainActivity extends Activity
         androidBridge.setActivity(this);
         webViewHost = new WebViewHost(this, themeManager, oauthManager, androidBridge, this);
         webViewHost.setListener(this);
+        attachSyncEventListener();
 
         rootLayout = new FrameLayout(this);
         rootLayout.setBackgroundColor(themeManager.getBackgroundColor());
@@ -179,6 +180,46 @@ public class MainActivity extends Activity
     /** Keep the splash visible and replace it with a readable failure message. */
     public void showFatalError(String message) {
         splash.showFatalError(message);
+    }
+
+    /** Restarts CoreServerService cleanly (without re-extracting runtime) so pulled chats reload. */
+    public void restartCoreOnly() {
+        splash.clearFatal();
+        appLoaded = false;
+        loadedGeneration = -1;
+        splashDeadline = System.currentTimeMillis() + SPLASH_TIMEOUT_MS;
+        splash.showLoading();
+        CoreServiceLauncher.stop(this);
+        handler.postDelayed(this::startCoreService, 400);
+    }
+
+    /** Soft-refreshes the WebView UI cleanly without stopping CoreServerService (~1s refresh). */
+    public void softRefreshWebView() {
+        if (webViewHost != null && webViewHost.getWebView() != null) {
+            webViewHost.loadApp();
+        }
+    }
+
+    private void attachSyncEventListener() {
+        com.agy.sync.SyncManager.getInstance(this).setEventListener(new com.agy.sync.SyncManager.EventListener() {
+            @Override
+            public void onSyncEvent(final org.json.JSONObject event) {
+                if (webViewHost == null || webViewHost.getWebView() == null || event == null) return;
+                final String payload = event.toString();
+                webViewHost.getWebView().post(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            if (webViewHost != null && webViewHost.getWebView() != null) {
+                                webViewHost.getWebView().evaluateJavascript(
+                                        "window.__agOnSyncEvent && window.__agOnSyncEvent(" + payload + ");", null);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            }
+        });
     }
 
     /** Retry re-runs install + start: stop the service, then start it again. */
@@ -234,6 +275,7 @@ public class MainActivity extends Activity
             activeActivity = null;
         }
         AppLifecycle.destroy(handler);
+        com.agy.sync.SyncManager.getInstance(this).setEventListener(null);
         if (androidBridge != null) {
             androidBridge.setActivity(null);
         }
@@ -427,6 +469,68 @@ public class MainActivity extends Activity
     }
 
     public static final int REQUEST_DIR_CHOOSER = 2002;
+    public static final int REQUEST_SYNC_EXPORT_FILE = 2003;
+    public static final int REQUEST_SYNC_IMPORT_FILE = 2004;
+    public static final int REQUEST_SYNC_DIR_CHOOSER = 2005;
+
+    private String pendingSyncDirPurpose = "project";
+
+    public void launchSyncExportPicker() {
+        try {
+            String ts = new java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US)
+                    .format(new java.util.Date());
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("application/zip");
+            intent.putExtra(Intent.EXTRA_TITLE, "antigravity-sync-" + ts + ".agysync.zip");
+            startActivityForResult(intent, REQUEST_SYNC_EXPORT_FILE);
+        } catch (Throwable t) {
+            Log.w(TAG, "Cannot launch sync export picker: " + t.getMessage());
+            dispatchSyncEventJs("export_result", "{\"ok\":false,\"error\":\"Cannot open file save dialog\"}");
+        }
+    }
+
+    public void launchSyncImportPicker() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/zip", "application/octet-stream", "*/*"});
+            startActivityForResult(intent, REQUEST_SYNC_IMPORT_FILE);
+        } catch (Throwable t) {
+            Log.w(TAG, "Cannot launch sync import picker: " + t.getMessage());
+            dispatchSyncEventJs("import_result", "{\"ok\":false,\"error\":\"Cannot open file picker\"}");
+        }
+    }
+
+    public void launchSyncDirectoryPicker(String purpose) {
+        this.pendingSyncDirPurpose = (purpose != null && !purpose.isEmpty()) ? purpose : "project";
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(intent, REQUEST_SYNC_DIR_CHOOSER);
+        } catch (Throwable t) {
+            Log.w(TAG, "Cannot launch sync directory picker: " + t.getMessage());
+            dispatchSyncEventJs("dir_picked", "{\"purpose\":" + org.json.JSONObject.quote(pendingSyncDirPurpose) + ",\"path\":null}");
+        }
+    }
+
+    private void dispatchSyncEventJs(final String type, final String dataJson) {
+        if (webViewHost == null || webViewHost.getWebView() == null) return;
+        webViewHost.getWebView().post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String ev = "{\"type\":" + org.json.JSONObject.quote(type) + ",\"data\":" + dataJson + "}";
+                    webViewHost.getWebView().evaluateJavascript(
+                            "window.__agOnSyncEvent && window.__agOnSyncEvent(" + ev + ");", null);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
 
     public void launchDirectoryPicker() {
         try {
@@ -445,6 +549,37 @@ public class MainActivity extends Activity
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_SYNC_EXPORT_FILE) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                com.agy.sync.SyncManager.getInstance(this).exportArchiveToUriAsync(data.getData());
+            } else {
+                dispatchSyncEventJs("export_result", "{\"ok\":false,\"cancelled\":true,\"error\":\"Export cancelled\"}");
+            }
+            return;
+        }
+        if (requestCode == REQUEST_SYNC_IMPORT_FILE) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                com.agy.sync.SyncManager.getInstance(this).importArchiveFromUriAsync(data.getData());
+            } else {
+                dispatchSyncEventJs("import_result", "{\"ok\":false,\"cancelled\":true,\"error\":\"Import cancelled\"}");
+            }
+            return;
+        }
+        if (requestCode == REQUEST_SYNC_DIR_CHOOSER) {
+            String realPath = null;
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Uri treeUri = data.getData();
+                try {
+                    getContentResolver().takePersistableUriPermission(treeUri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                } catch (Throwable ignored) {}
+                realPath = com.agy.util.DocumentsContractHelper.resolveTreeUriToPath(this, treeUri);
+            }
+            String pathJson = realPath != null ? org.json.JSONObject.quote(realPath) : "null";
+            dispatchSyncEventJs("dir_picked",
+                    "{\"purpose\":" + org.json.JSONObject.quote(pendingSyncDirPurpose) + ",\"path\":" + pathJson + "}");
+            return;
+        }
         if (requestCode == REQUEST_DIR_CHOOSER) {
             String realPath = null;
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {

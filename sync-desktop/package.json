@@ -1,0 +1,17 @@
+{
+  "name": "antigravity-sync-desktop",
+  "version": "1.0.0",
+  "description": "Cross-platform laptop companion for syncing Antigravity chats and project files with Antigravity for Android via GitHub, Google Drive, or .agysync.zip.",
+  "private": true,
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "agy-sync": "./bin/agy-sync.js"
+  },
+  "scripts": {
+    "ui": "node ./bin/agy-sync.js ui",
+    "sync": "node ./bin/agy-sync.js sync",
+    "test": "node ./tests/run_tests.js"
+  }
+}

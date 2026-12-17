@@ -49,6 +49,12 @@ src/patches/theme_sync/notify.js
 src/patches/theme_sync/install.js
 src/patches/theme_sync/public-api.js
 
+bundle iife patches/sync_panel.js
+src/patches/sync_panel/styles.js
+src/patches/sync_panel/bridge.js
+src/patches/sync_panel/ui.js
+src/patches/sync_panel/install.js
+
 bundle iife patches/startup_ready.js
 src/patches/startup_ready/signal.js
 src/patches/startup_ready/error-capture.js

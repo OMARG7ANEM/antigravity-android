@@ -48,6 +48,7 @@ No PRoot, chroot, or virtualization overhead. Antigravity runs **bare-metal insi
 * **Desktop Mode:** Instant toggle in Appearance settings for tablets, external keyboards, and Samsung DeX.
 * **Universal ARMv8.0-A Support:** Built-in transparent atomic & SIMD emulation (`liblse_compat.so`) for older CPUs.
 * **Background Micro-Daemon:** Ultra-lightweight `agy-daemon` (<10 MB RAM) with cron scheduler, file watcher, and AI task queue.
+* **Laptop ↔ Android Sync:** 3-way sync of chats, artifacts, and project files via **GitHub Repo**, **Google Drive**, or **`.agysync.zip` / Shared Folder** with optional auto-sync and a zero-dependency laptop companion (`sync-desktop/`, see [docs/SYNC.md](docs/SYNC.md)).
 
 ---
 
@@ -104,7 +105,8 @@ antigravity/
 ├── app/                # Android host app (native splash, WebView, system bridges)
 ├── web/                # Local web frontend, desktop mode toggle, themes
 ├── env/                # Bionic userspace, Termux overlay, pkg manager, liblse_compat
-├── docs/assets/        # Screenshots, banners, and diagrams
+├── sync-desktop/       # Laptop companion CLI & local Web UI (Node.js, zero deps)
+├── docs/               # Sync guide (SYNC.md), screenshots, banners, and diagrams
 ├── build.sh            # Root APK build script
 └── test_all_modules.sh # Test suite for all 6 modules
 ```
