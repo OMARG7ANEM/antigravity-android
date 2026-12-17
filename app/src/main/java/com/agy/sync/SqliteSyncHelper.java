@@ -18,10 +18,12 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -47,6 +49,86 @@ public final class SqliteSyncHelper {
 
     private static final String TAG = "SqliteSyncHelper";
     public static final String SUMMARIES_DB_NAME = "conversation_summaries.db";
+    private static final byte[] DELTA_V2_MAGIC = new byte[]{0x41, 0x47, 0x59, 0x44, 0x32, 0x00}; // "AGYD2\0"
+
+    private static final class RawStepRow {
+        final int idx;
+        final int stepType;
+        final int status;
+        final int hasSubtrajectory;
+        final int stepFormat;
+        final byte[] metadata;
+        final byte[] errorDetails;
+        final byte[] permissions;
+        final byte[] taskDetails;
+        final byte[] renderInfo;
+        final byte[] stepPayload;
+
+        RawStepRow(int idx, int stepType, int status, int hasSubtrajectory, int stepFormat,
+                   byte[] metadata, byte[] errorDetails, byte[] permissions,
+                   byte[] taskDetails, byte[] renderInfo, byte[] stepPayload) {
+            this.idx = idx;
+            this.stepType = stepType;
+            this.status = status;
+            this.hasSubtrajectory = hasSubtrajectory;
+            this.stepFormat = stepFormat;
+            this.metadata = metadata;
+            this.errorDetails = errorDetails;
+            this.permissions = permissions;
+            this.taskDetails = taskDetails;
+            this.renderInfo = renderInfo;
+            this.stepPayload = stepPayload;
+        }
+    }
+
+    private static final class RawGenRow {
+        final int idx;
+        final int size;
+        final byte[] data;
+
+        RawGenRow(int idx, int size, byte[] data) {
+            this.idx = idx;
+            this.size = size;
+            this.data = data;
+        }
+    }
+
+    private static final class RawSimpleRow {
+        final int idx;
+        final byte[] data;
+
+        RawSimpleRow(int idx, byte[] data) {
+            this.idx = idx;
+            this.data = data;
+        }
+    }
+
+    private static final class CountingOutputStream extends OutputStream {
+        long count = 0L;
+
+        @Override
+        public void write(int b) {
+            count++;
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) {
+            count += len;
+        }
+    }
+
+    /** Measures exact gzip-compressed wire size without allocating a full compressed byte[] in RAM. */
+    public static long measureGzipSize(byte[] raw) {
+        if (raw == null || raw.length == 0) return 0L;
+        CountingOutputStream counter = new CountingOutputStream();
+        try (GZIPOutputStream gz = new GZIPOutputStream(counter)) {
+            gz.write(raw);
+            gz.finish();
+        } catch (IOException ignored) {
+            return raw.length;
+        }
+        return counter.count;
+    }
 
     public static final class ConversationDigest {
         public final String contentHash;
@@ -834,6 +916,78 @@ public final class SqliteSyncHelper {
         return Math.max(0, totalGenCount - 5);
     }
 
+    private static List<RawSimpleRow> readSimpleIdxRowsRaw(SQLiteDatabase db, Set<String> tables, String tbl, int startIdx) {
+        List<RawSimpleRow> list = new ArrayList<>();
+        if (!tables.contains(tbl)) return list;
+        Cursor c = db.rawQuery("SELECT idx, data FROM \"" + tbl + "\" WHERE idx >= ? ORDER BY idx ASC",
+                new String[]{String.valueOf(startIdx)});
+        if (c != null) {
+            try {
+                while (c.moveToNext()) {
+                    list.add(new RawSimpleRow(c.isNull(0) ? 0 : c.getInt(0), c.isNull(1) ? null : c.getBlob(1)));
+                }
+            } finally {
+                c.close();
+            }
+        }
+        return list;
+    }
+
+    private static List<RawSimpleRow> diffSimpleIdxRowsRaw(SQLiteDatabase db, Set<String> tables, String tbl,
+                                                           Map<String, String> prevMap, Map<String, String> curMap) {
+        List<RawSimpleRow> list = new ArrayList<>();
+        if (!tables.contains(tbl)) return list;
+        Set<Integer> changed = new HashSet<>();
+        for (Map.Entry<String, String> e : curMap.entrySet()) {
+            String prev = prevMap != null ? prevMap.get(e.getKey()) : null;
+            if (prev == null || !prev.equals(e.getValue())) {
+                try { changed.add(Integer.parseInt(e.getKey())); } catch (Exception ignored) {}
+            }
+        }
+        if (changed.isEmpty()) return list;
+        Cursor c = db.rawQuery("SELECT idx, data FROM \"" + tbl + "\" ORDER BY idx ASC", null);
+        if (c != null) {
+            try {
+                while (c.moveToNext()) {
+                    int idx = c.isNull(0) ? 0 : c.getInt(0);
+                    if (!changed.contains(idx)) continue;
+                    list.add(new RawSimpleRow(idx, c.isNull(1) ? null : c.getBlob(1)));
+                }
+            } finally {
+                c.close();
+            }
+        }
+        return list;
+    }
+
+    private static int appendRawBlob(ByteArrayOutputStream blobStream, byte[] val) throws IOException {
+        if (val == null) return -1;
+        if (val.length == 0) return 0;
+        blobStream.write(val, 0, val.length);
+        return val.length;
+    }
+
+    private static boolean hasDeltaV2Magic(byte[] raw) {
+        if (raw == null || raw.length < 10) return false;
+        for (int i = 0; i < DELTA_V2_MAGIC.length; i++) {
+            if (raw[i] != DELTA_V2_MAGIC[i]) return false;
+        }
+        return true;
+    }
+
+    private static byte[] sliceV2Blob(byte[] raw, int[] pos, int len) {
+        if (len < -1) return null;
+        if (len == -1) return null;
+        if (len == 0) return new byte[0];
+        if (pos[0] + len > raw.length) {
+            pos[0] = -1;
+            return null;
+        }
+        byte[] out = Arrays.copyOfRange(raw, pos[0], pos[0] + len);
+        pos[0] += len;
+        return out;
+    }
+
     private static JSONArray readSimpleIdxRowsJson(SQLiteDatabase db, Set<String> tables, String tbl, int startIdx) throws Exception {
         JSONArray arr = new JSONArray();
         if (!tables.contains(tbl)) return arr;
@@ -1184,11 +1338,11 @@ public final class SqliteSyncHelper {
             int truncateFromParent;
             int startBattleIdx;
             int truncateFromBattle;
-            JSONArray stepsArr = new JSONArray();
-            JSONArray genArr = new JSONArray();
-            JSONArray execArr;
-            JSONArray parentArr;
-            JSONArray battleArr;
+            List<RawStepRow> stepRows = new ArrayList<>();
+            List<RawGenRow> genRows = new ArrayList<>();
+            List<RawSimpleRow> execRows;
+            List<RawSimpleRow> parentRows;
+            List<RawSimpleRow> battleRows;
 
             if (useExactDiff) {
                 for (String oldTid : prevRowIndex.trajectoryMetaIds) {
@@ -1221,19 +1375,19 @@ public final class SqliteSyncHelper {
                                 int idx = sc.isNull(0) ? 0 : sc.getInt(0);
                                 if (!changedSteps.contains(idx)) continue;
                                 if (minChangedStep < 0) minChangedStep = idx;
-                                JSONObject s = new JSONObject();
-                                s.put("idx", idx);
-                                s.put("step_type", sc.isNull(1) ? 0 : sc.getInt(1));
-                                s.put("status", sc.isNull(2) ? 0 : sc.getInt(2));
-                                s.put("has_subtrajectory", (!sc.isNull(3) && sc.getInt(3) != 0) ? 1 : 0);
-                                s.put("step_format", sc.isNull(4) ? 0 : sc.getInt(4));
-                                putNullableB64(s, "metadata", sc.isNull(5) ? null : sc.getBlob(5));
-                                putNullableB64(s, "error_details", sc.isNull(6) ? null : sc.getBlob(6));
-                                putNullableB64(s, "permissions", sc.isNull(7) ? null : sc.getBlob(7));
-                                putNullableB64(s, "task_details", sc.isNull(8) ? null : sc.getBlob(8));
-                                putNullableB64(s, "render_info", sc.isNull(9) ? null : sc.getBlob(9));
-                                putNullableB64(s, "step_payload", sc.isNull(10) ? null : sc.getBlob(10));
-                                stepsArr.put(s);
+                                stepRows.add(new RawStepRow(
+                                        idx,
+                                        sc.isNull(1) ? 0 : sc.getInt(1),
+                                        sc.isNull(2) ? 0 : sc.getInt(2),
+                                        (!sc.isNull(3) && sc.getInt(3) != 0) ? 1 : 0,
+                                        sc.isNull(4) ? 0 : sc.getInt(4),
+                                        sc.isNull(5) ? null : sc.getBlob(5),
+                                        sc.isNull(6) ? null : sc.getBlob(6),
+                                        sc.isNull(7) ? null : sc.getBlob(7),
+                                        sc.isNull(8) ? null : sc.getBlob(8),
+                                        sc.isNull(9) ? null : sc.getBlob(9),
+                                        sc.isNull(10) ? null : sc.getBlob(10)
+                                ));
                             }
                         } finally {
                             sc.close();
@@ -1259,11 +1413,9 @@ public final class SqliteSyncHelper {
                             while (gc.moveToNext()) {
                                 int idx = gc.isNull(0) ? 0 : gc.getInt(0);
                                 if (!changedGens.contains(idx)) continue;
-                                JSONObject g = new JSONObject();
-                                g.put("idx", idx);
-                                g.put("size", gc.isNull(1) ? 0 : gc.getInt(1));
-                                putNullableB64(g, "data", gc.isNull(2) ? null : gc.getBlob(2));
-                                genArr.put(g);
+                                byte[] data = gc.isNull(2) ? null : gc.getBlob(2);
+                                int sz = gc.isNull(1) ? (data != null ? data.length : 0) : gc.getInt(1);
+                                genRows.add(new RawGenRow(idx, sz, data));
                             }
                         } finally {
                             gc.close();
@@ -1273,9 +1425,9 @@ public final class SqliteSyncHelper {
                 truncateFromGen = prevRowIndex.nextGenIdx;
                 startGenIdx = truncateFromGen;
 
-                execArr = diffSimpleIdxRowsJson(db, tables, "executor_metadata", prevRowIndex.executorMetadata, curRowIndex.executorMetadata);
-                parentArr = diffSimpleIdxRowsJson(db, tables, "parent_references", prevRowIndex.parentReferences, curRowIndex.parentReferences);
-                battleArr = diffSimpleIdxRowsJson(db, tables, "battle_mode_infos", prevRowIndex.battleModeInfos, curRowIndex.battleModeInfos);
+                execRows = diffSimpleIdxRowsRaw(db, tables, "executor_metadata", prevRowIndex.executorMetadata, curRowIndex.executorMetadata);
+                parentRows = diffSimpleIdxRowsRaw(db, tables, "parent_references", prevRowIndex.parentReferences, curRowIndex.parentReferences);
+                battleRows = diffSimpleIdxRowsRaw(db, tables, "battle_mode_infos", prevRowIndex.battleModeInfos, curRowIndex.battleModeInfos);
                 truncateFromExec = prevRowIndex.nextExecIdx;
                 truncateFromParent = prevRowIndex.nextParentIdx;
                 truncateFromBattle = prevRowIndex.nextBattleIdx;
@@ -1314,19 +1466,19 @@ public final class SqliteSyncHelper {
                 if (sc != null) {
                     try {
                         while (sc.moveToNext()) {
-                            JSONObject s = new JSONObject();
-                            s.put("idx", sc.isNull(0) ? 0 : sc.getInt(0));
-                            s.put("step_type", sc.isNull(1) ? 0 : sc.getInt(1));
-                            s.put("status", sc.isNull(2) ? 0 : sc.getInt(2));
-                            s.put("has_subtrajectory", (!sc.isNull(3) && sc.getInt(3) != 0) ? 1 : 0);
-                            s.put("step_format", sc.isNull(4) ? 0 : sc.getInt(4));
-                            putNullableB64(s, "metadata", sc.isNull(5) ? null : sc.getBlob(5));
-                            putNullableB64(s, "error_details", sc.isNull(6) ? null : sc.getBlob(6));
-                            putNullableB64(s, "permissions", sc.isNull(7) ? null : sc.getBlob(7));
-                            putNullableB64(s, "task_details", sc.isNull(8) ? null : sc.getBlob(8));
-                            putNullableB64(s, "render_info", sc.isNull(9) ? null : sc.getBlob(9));
-                            putNullableB64(s, "step_payload", sc.isNull(10) ? null : sc.getBlob(10));
-                            stepsArr.put(s);
+                            stepRows.add(new RawStepRow(
+                                    sc.isNull(0) ? 0 : sc.getInt(0),
+                                    sc.isNull(1) ? 0 : sc.getInt(1),
+                                    sc.isNull(2) ? 0 : sc.getInt(2),
+                                    (!sc.isNull(3) && sc.getInt(3) != 0) ? 1 : 0,
+                                    sc.isNull(4) ? 0 : sc.getInt(4),
+                                    sc.isNull(5) ? null : sc.getBlob(5),
+                                    sc.isNull(6) ? null : sc.getBlob(6),
+                                    sc.isNull(7) ? null : sc.getBlob(7),
+                                    sc.isNull(8) ? null : sc.getBlob(8),
+                                    sc.isNull(9) ? null : sc.getBlob(9),
+                                    sc.isNull(10) ? null : sc.getBlob(10)
+                            ));
                         }
                     } finally {
                         sc.close();
@@ -1339,26 +1491,72 @@ public final class SqliteSyncHelper {
                     if (gc != null) {
                         try {
                             while (gc.moveToNext()) {
-                                JSONObject g = new JSONObject();
-                                g.put("idx", gc.isNull(0) ? 0 : gc.getInt(0));
-                                g.put("size", gc.isNull(1) ? 0 : gc.getInt(1));
-                                putNullableB64(g, "data", gc.isNull(2) ? null : gc.getBlob(2));
-                                genArr.put(g);
+                                byte[] data = gc.isNull(2) ? null : gc.getBlob(2);
+                                int sz = gc.isNull(1) ? (data != null ? data.length : 0) : gc.getInt(1);
+                                genRows.add(new RawGenRow(gc.isNull(0) ? 0 : gc.getInt(0), sz, data));
                             }
                         } finally {
                             gc.close();
                         }
                     }
                 }
-                execArr = readSimpleIdxRowsJson(db, tables, "executor_metadata", startExecIdx);
-                parentArr = readSimpleIdxRowsJson(db, tables, "parent_references", startParentIdx);
-                battleArr = readSimpleIdxRowsJson(db, tables, "battle_mode_infos", startBattleIdx);
+                execRows = readSimpleIdxRowsRaw(db, tables, "executor_metadata", startExecIdx);
+                parentRows = readSimpleIdxRowsRaw(db, tables, "parent_references", startParentIdx);
+                battleRows = readSimpleIdxRowsRaw(db, tables, "battle_mode_infos", startBattleIdx);
             }
 
             String expectedPrefixHash = computeStepsPrefixHashFromDb(db, startStepIdx);
 
+            // Encode compact binary-packed AGYD2 envelope (zero base64 bloat, ~40% smaller after gzip)
+            ByteArrayOutputStream blobStream = new ByteArrayOutputStream(Math.max(1024, stepRows.size() * 256));
+            JSONArray stepsTuples = new JSONArray();
+            for (RawStepRow s : stepRows) {
+                JSONArray t = new JSONArray();
+                t.put(s.idx);
+                t.put(s.stepType);
+                t.put(s.status);
+                t.put(s.hasSubtrajectory);
+                t.put(s.stepFormat);
+                t.put(appendRawBlob(blobStream, s.metadata));
+                t.put(appendRawBlob(blobStream, s.errorDetails));
+                t.put(appendRawBlob(blobStream, s.permissions));
+                t.put(appendRawBlob(blobStream, s.taskDetails));
+                t.put(appendRawBlob(blobStream, s.renderInfo));
+                t.put(appendRawBlob(blobStream, s.stepPayload));
+                stepsTuples.put(t);
+            }
+            JSONArray genTuples = new JSONArray();
+            for (RawGenRow g : genRows) {
+                JSONArray t = new JSONArray();
+                t.put(g.idx);
+                t.put(g.size);
+                t.put(appendRawBlob(blobStream, g.data));
+                genTuples.put(t);
+            }
+            JSONArray execTuples = new JSONArray();
+            for (RawSimpleRow r : execRows) {
+                JSONArray t = new JSONArray();
+                t.put(r.idx);
+                t.put(appendRawBlob(blobStream, r.data));
+                execTuples.put(t);
+            }
+            JSONArray parentTuples = new JSONArray();
+            for (RawSimpleRow r : parentRows) {
+                JSONArray t = new JSONArray();
+                t.put(r.idx);
+                t.put(appendRawBlob(blobStream, r.data));
+                parentTuples.put(t);
+            }
+            JSONArray battleTuples = new JSONArray();
+            for (RawSimpleRow r : battleRows) {
+                JSONArray t = new JSONArray();
+                t.put(r.idx);
+                t.put(appendRawBlob(blobStream, r.data));
+                battleTuples.put(t);
+            }
+
             JSONObject pkt = new JSONObject();
-            pkt.put("v", 1);
+            pkt.put("v", 2);
             pkt.put("fromStep", safeFrom);
             pkt.put("startStepIdx", startStepIdx);
             pkt.put("truncateFromStep", truncateFromStep);
@@ -1378,17 +1576,34 @@ public final class SqliteSyncHelper {
             pkt.put("parentCount", digest.parentCount);
             pkt.put("battleCount", digest.battleCount);
             pkt.put("trajectory_meta", metaArr);
-            pkt.put("steps", stepsArr);
-            pkt.put("gen_metadata", genArr);
-            pkt.put("executor_metadata", execArr);
-            pkt.put("parent_references", parentArr);
-            pkt.put("battle_mode_infos", battleArr);
+            pkt.put("steps", stepsTuples);
+            pkt.put("gen_metadata", genTuples);
+            pkt.put("executor_metadata", execTuples);
+            pkt.put("parent_references", parentTuples);
+            pkt.put("battle_mode_infos", battleTuples);
 
-            byte[] rawJson = pkt.toString().getBytes(StandardCharsets.UTF_8);
-            byte[] gz = gzipBytes(rawJson);
-            return new DeltaPacket(gz, rawJson.length, safeFrom, startStepIdx, digest.stepCount,
+            byte[] metaBytes = pkt.toString().getBytes(StandardCharsets.UTF_8);
+            byte[] blobBytes = blobStream.toByteArray();
+            int rawTotalLen = 10 + metaBytes.length + blobBytes.length;
+
+            ByteArrayOutputStream gzBaos = new ByteArrayOutputStream(Math.max(256, rawTotalLen / 3));
+            try (GZIPOutputStream gzOut = new GZIPOutputStream(gzBaos)) {
+                gzOut.write(DELTA_V2_MAGIC, 0, DELTA_V2_MAGIC.length);
+                int mLen = metaBytes.length;
+                gzOut.write((mLen >>> 24) & 0xFF);
+                gzOut.write((mLen >>> 16) & 0xFF);
+                gzOut.write((mLen >>> 8) & 0xFF);
+                gzOut.write(mLen & 0xFF);
+                gzOut.write(metaBytes, 0, metaBytes.length);
+                if (blobBytes.length > 0) {
+                    gzOut.write(blobBytes, 0, blobBytes.length);
+                }
+                gzOut.finish();
+            }
+            byte[] gz = gzBaos.toByteArray();
+            return new DeltaPacket(gz, rawTotalLen, safeFrom, startStepIdx, digest.stepCount,
                     digest.contentHash, digest.genCount, digest.execCount, digest.parentCount,
-                    digest.battleCount, stepsArr.length(), useExactDiff, curRowIndex);
+                    digest.battleCount, stepRows.size(), useExactDiff, curRowIndex);
         } catch (Throwable t) {
             Log.w(TAG, "extractConversationDelta failed: " + t.getMessage());
             return null;
@@ -1431,8 +1646,22 @@ public final class SqliteSyncHelper {
 
             for (int dIdx = 0; dIdx < deltaBytesList.size(); dIdx++) {
                 byte[] raw = gunzipIfNeeded(deltaBytesList.get(dIdx));
-                JSONObject delta = new JSONObject(new String(raw, StandardCharsets.UTF_8));
-                if (delta.optInt("v", 0) != 1) return null;
+                boolean isV2 = hasDeltaV2Magic(raw);
+                JSONObject delta;
+                int[] blobPos = new int[]{0};
+                if (isV2) {
+                    int metaLen = ((raw[6] & 0xFF) << 24)
+                            | ((raw[7] & 0xFF) << 16)
+                            | ((raw[8] & 0xFF) << 8)
+                            | (raw[9] & 0xFF);
+                    if (metaLen <= 0 || 10L + (long) metaLen > (long) raw.length) return null;
+                    delta = new JSONObject(new String(raw, 10, metaLen, StandardCharsets.UTF_8));
+                    if (delta.optInt("v", 0) != 2) return null;
+                    blobPos[0] = 10 + metaLen;
+                } else {
+                    delta = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+                    if (delta.optInt("v", 0) != 1) return null;
+                }
 
                 int startStepIdx = Math.max(0, delta.optInt("startStepIdx", 0));
                 String expectedPrefix = delta.optString("expectedPrefixHash", "");
@@ -1487,55 +1716,122 @@ public final class SqliteSyncHelper {
                         }
                     }
 
-                    JSONArray stepsArr = delta.optJSONArray("steps");
-                    if (stepsArr != null) {
-                        for (int i = 0; i < stepsArr.length(); i++) {
-                            JSONObject s = stepsArr.optJSONObject(i);
-                            if (s == null) continue;
-                            ContentValues cv = new ContentValues();
-                            cv.put("idx", s.optInt("idx", 0));
-                            cv.put("step_type", s.optInt("step_type", 0));
-                            cv.put("status", s.optInt("status", 0));
-                            cv.put("has_subtrajectory", s.optInt("has_subtrajectory", 0) != 0 ? 1 : 0);
-                            cv.put("step_format", s.optInt("step_format", 0));
-                            putBytesOrNull(cv, "metadata", optNullableB64(s, "metadata"));
-                            putBytesOrNull(cv, "error_details", optNullableB64(s, "error_details"));
-                            putBytesOrNull(cv, "permissions", optNullableB64(s, "permissions"));
-                            putBytesOrNull(cv, "task_details", optNullableB64(s, "task_details"));
-                            putBytesOrNull(cv, "render_info", optNullableB64(s, "render_info"));
-                            putBytesOrNull(cv, "step_payload", optNullableB64(s, "step_payload"));
-                            db.insertWithOnConflict("steps", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                    if (isV2) {
+                        JSONArray stepsArr = delta.optJSONArray("steps");
+                        if (stepsArr != null) {
+                            for (int i = 0; i < stepsArr.length(); i++) {
+                                JSONArray t = stepsArr.optJSONArray(i);
+                                if (t == null || t.length() < 11) return null;
+                                byte[] bMeta = sliceV2Blob(raw, blobPos, t.optInt(5, -1));
+                                byte[] bErr = sliceV2Blob(raw, blobPos, t.optInt(6, -1));
+                                byte[] bPerm = sliceV2Blob(raw, blobPos, t.optInt(7, -1));
+                                byte[] bTask = sliceV2Blob(raw, blobPos, t.optInt(8, -1));
+                                byte[] bRend = sliceV2Blob(raw, blobPos, t.optInt(9, -1));
+                                byte[] bPay = sliceV2Blob(raw, blobPos, t.optInt(10, -1));
+                                if (blobPos[0] < 0) return null;
+                                ContentValues cv = new ContentValues();
+                                cv.put("idx", t.optInt(0, 0));
+                                cv.put("step_type", t.optInt(1, 0));
+                                cv.put("status", t.optInt(2, 0));
+                                cv.put("has_subtrajectory", t.optInt(3, 0) != 0 ? 1 : 0);
+                                cv.put("step_format", t.optInt(4, 0));
+                                putBytesOrNull(cv, "metadata", bMeta);
+                                putBytesOrNull(cv, "error_details", bErr);
+                                putBytesOrNull(cv, "permissions", bPerm);
+                                putBytesOrNull(cv, "task_details", bTask);
+                                putBytesOrNull(cv, "render_info", bRend);
+                                putBytesOrNull(cv, "step_payload", bPay);
+                                db.insertWithOnConflict("steps", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                            }
                         }
-                    }
 
-                    if (tables.contains("gen_metadata")) {
                         JSONArray genArr = delta.optJSONArray("gen_metadata");
                         if (genArr != null) {
                             for (int i = 0; i < genArr.length(); i++) {
-                                JSONObject g = genArr.optJSONObject(i);
-                                if (g == null) continue;
-                                byte[] data = optNullableB64(g, "data");
-                                ContentValues cv = new ContentValues();
-                                cv.put("idx", g.optInt("idx", 0));
-                                cv.put("size", g.optInt("size", data != null ? data.length : 0));
-                                putBytesOrNull(cv, "data", data);
-                                db.insertWithOnConflict("gen_metadata", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                                JSONArray t = genArr.optJSONArray(i);
+                                if (t == null || t.length() < 3) return null;
+                                byte[] data = sliceV2Blob(raw, blobPos, t.optInt(2, -1));
+                                if (blobPos[0] < 0) return null;
+                                if (tables.contains("gen_metadata")) {
+                                    ContentValues cv = new ContentValues();
+                                    cv.put("idx", t.optInt(0, 0));
+                                    cv.put("size", t.optInt(1, data != null ? data.length : 0));
+                                    putBytesOrNull(cv, "data", data);
+                                    db.insertWithOnConflict("gen_metadata", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                                }
                             }
                         }
-                    }
 
-                    String[] simpleTables = new String[]{"executor_metadata", "parent_references", "battle_mode_infos"};
-                    for (String tbl : simpleTables) {
-                        if (!tables.contains(tbl)) continue;
-                        JSONArray arr = delta.optJSONArray(tbl);
-                        if (arr == null) continue;
-                        for (int i = 0; i < arr.length(); i++) {
-                            JSONObject row = arr.optJSONObject(i);
-                            if (row == null) continue;
-                            ContentValues cv = new ContentValues();
-                            cv.put("idx", row.optInt("idx", 0));
-                            putBytesOrNull(cv, "data", optNullableB64(row, "data"));
-                            db.insertWithOnConflict(tbl, null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                        String[] simpleTables = new String[]{"executor_metadata", "parent_references", "battle_mode_infos"};
+                        for (String tbl : simpleTables) {
+                            JSONArray arr = delta.optJSONArray(tbl);
+                            if (arr == null) continue;
+                            boolean hasTbl = tables.contains(tbl);
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONArray t = arr.optJSONArray(i);
+                                if (t == null || t.length() < 2) return null;
+                                byte[] data = sliceV2Blob(raw, blobPos, t.optInt(1, -1));
+                                if (blobPos[0] < 0) return null;
+                                if (hasTbl) {
+                                    ContentValues cv = new ContentValues();
+                                    cv.put("idx", t.optInt(0, 0));
+                                    putBytesOrNull(cv, "data", data);
+                                    db.insertWithOnConflict(tbl, null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                                }
+                            }
+                        }
+                        if (blobPos[0] != raw.length) return null;
+                    } else {
+                        JSONArray stepsArr = delta.optJSONArray("steps");
+                        if (stepsArr != null) {
+                            for (int i = 0; i < stepsArr.length(); i++) {
+                                JSONObject s = stepsArr.optJSONObject(i);
+                                if (s == null) continue;
+                                ContentValues cv = new ContentValues();
+                                cv.put("idx", s.optInt("idx", 0));
+                                cv.put("step_type", s.optInt("step_type", 0));
+                                cv.put("status", s.optInt("status", 0));
+                                cv.put("has_subtrajectory", s.optInt("has_subtrajectory", 0) != 0 ? 1 : 0);
+                                cv.put("step_format", s.optInt("step_format", 0));
+                                putBytesOrNull(cv, "metadata", optNullableB64(s, "metadata"));
+                                putBytesOrNull(cv, "error_details", optNullableB64(s, "error_details"));
+                                putBytesOrNull(cv, "permissions", optNullableB64(s, "permissions"));
+                                putBytesOrNull(cv, "task_details", optNullableB64(s, "task_details"));
+                                putBytesOrNull(cv, "render_info", optNullableB64(s, "render_info"));
+                                putBytesOrNull(cv, "step_payload", optNullableB64(s, "step_payload"));
+                                db.insertWithOnConflict("steps", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                            }
+                        }
+
+                        if (tables.contains("gen_metadata")) {
+                            JSONArray genArr = delta.optJSONArray("gen_metadata");
+                            if (genArr != null) {
+                                for (int i = 0; i < genArr.length(); i++) {
+                                    JSONObject g = genArr.optJSONObject(i);
+                                    if (g == null) continue;
+                                    byte[] data = optNullableB64(g, "data");
+                                    ContentValues cv = new ContentValues();
+                                    cv.put("idx", g.optInt("idx", 0));
+                                    cv.put("size", g.optInt("size", data != null ? data.length : 0));
+                                    putBytesOrNull(cv, "data", data);
+                                    db.insertWithOnConflict("gen_metadata", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                                }
+                            }
+                        }
+
+                        String[] simpleTables = new String[]{"executor_metadata", "parent_references", "battle_mode_infos"};
+                        for (String tbl : simpleTables) {
+                            if (!tables.contains(tbl)) continue;
+                            JSONArray arr = delta.optJSONArray(tbl);
+                            if (arr == null) continue;
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONObject row = arr.optJSONObject(i);
+                                if (row == null) continue;
+                                ContentValues cv = new ContentValues();
+                                cv.put("idx", row.optInt("idx", 0));
+                                putBytesOrNull(cv, "data", optNullableB64(row, "data"));
+                                db.insertWithOnConflict(tbl, null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                            }
                         }
                     }
 

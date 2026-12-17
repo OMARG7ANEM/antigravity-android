@@ -27,6 +27,7 @@ const {
   loadConversationRowIndex,
   saveConversationRowIndex,
   deleteConversationRowIndex,
+  measureGzipSize,
   extractConversationDelta,
   applyConversationDeltas,
   mergeConversationDb,
@@ -51,8 +52,9 @@ const { LanSyncServer } = require('./lan-server');
 
 const MAX_LOG_LINES = 200;
 const DELTA_MAX_CHAIN = 30;
-const DELTA_MAX_CHAIN_BYTES = 4 * 1024 * 1024;
-const DELTA_MAX_PACKET_BYTES = 2 * 1024 * 1024;
+const DELTA_MAX_CHAIN_BYTES = 16 * 1024 * 1024;  // 16 MB cumulative chain cap
+const DELTA_MAX_PACKET_BYTES = 8 * 1024 * 1024;  // 8 MB single delta packet cap
+const DELTA_MAX_WIRE_RATIO = 0.70;               // Use delta whenever it saves >= 30% vs compressed full DB
 
 function cloneEntry(e) {
   if (!e) return null;
@@ -1676,45 +1678,53 @@ class SyncEngine extends EventEmitter {
             expectedFromHash: remoteEntry.contentHash || ''
           }, this.configStore.tempDir);
 
-          if (delta && delta.gzippedBytes.length <= DELTA_MAX_PACKET_BYTES && delta.gzippedBytes.length < Math.floor(localBytes.length * 0.45)) {
-            const seq = existingDeltas.length + 1;
-            const deltaKey = makeChatDeltaKey(key, seq, remoteSteps, delta.toStep, delta.toHash);
-            uploads.set(deltaKey, delta.gzippedBytes);
+          if (delta && delta.gzippedBytes.length <= DELTA_MAX_PACKET_BYTES) {
+            const deltaLen = delta.gzippedBytes.length;
+            const fullWireBytes = localBytes.length < 32 * 1024
+              ? localBytes.length
+              : Math.min(localBytes.length, measureGzipSize(localBytes));
+            const maxWorthwhileDelta = Math.floor(fullWireBytes * DELTA_MAX_WIRE_RATIO);
+            if (deltaLen <= maxWorthwhileDelta) {
+              const seq = existingDeltas.length + 1;
+              const deltaKey = makeChatDeltaKey(key, seq, remoteSteps, delta.toStep, delta.toHash);
+              uploads.set(deltaKey, delta.gzippedBytes);
 
-            // Preserve base .db's sha256/encoding/chunks on remote; append delta reference!
-            const updatedEntry = cloneEntry(remoteEntry);
-            updatedEntry.baseStepCount = Number(remoteEntry.baseStepCount || remoteSteps);
-            updatedEntry.contentHash = delta.toHash;
-            updatedEntry.stepCount = delta.toStep;
-            if (delta.genCount) updatedEntry.genCount = delta.genCount;
-            if (delta.execCount) updatedEntry.execCount = delta.execCount;
-            if (delta.parentCount) updatedEntry.parentCount = delta.parentCount;
-            if (delta.battleCount) updatedEntry.battleCount = delta.battleCount;
-            updatedEntry.size = localBytes.length;
-            updatedEntry.mtimeMs = Date.now();
-            updatedEntry.deviceId = cfg.deviceId;
-            updatedEntry.deltas = [
-              ...existingDeltas.map(d => ({ ...d })),
-              {
-                key: deltaKey,
-                fromStep: remoteSteps,
-                toStep: delta.toStep,
-                fromHash: remoteEntry.contentHash || '',
-                toHash: delta.toHash,
-                size: delta.gzippedBytes.length,
-                genCount: delta.genCount,
-                execCount: delta.execCount,
-                parentCount: delta.parentCount,
-                battleCount: delta.battleCount
-              }
-            ];
-            nextManifest.entries[key] = updatedEntry;
-            delete localBaseOverrides[key];
-            if (delta.rowIndex) pendingRowIndexSaves.set(convId, delta.rowIndex);
-            const addedSteps = Math.max(0, delta.toStep - remoteSteps);
-            const exactTag = delta.exactDiff ? ', exact' : '';
-            this.log(`↑ Delta ${key}: +${addedSteps} new message step(s) (${fmtSize(delta.gzippedBytes.length)} instead of ${fmtSize(localBytes.length)}${exactTag})`);
-            continue;
+              // Preserve base .db's sha256/encoding/chunks on remote; append delta reference!
+              const updatedEntry = cloneEntry(remoteEntry);
+              updatedEntry.baseStepCount = Number(remoteEntry.baseStepCount || remoteSteps);
+              updatedEntry.contentHash = delta.toHash;
+              updatedEntry.stepCount = delta.toStep;
+              if (delta.genCount) updatedEntry.genCount = delta.genCount;
+              if (delta.execCount) updatedEntry.execCount = delta.execCount;
+              if (delta.parentCount) updatedEntry.parentCount = delta.parentCount;
+              if (delta.battleCount) updatedEntry.battleCount = delta.battleCount;
+              updatedEntry.size = localBytes.length;
+              updatedEntry.mtimeMs = Date.now();
+              updatedEntry.deviceId = cfg.deviceId;
+              updatedEntry.deltas = [
+                ...existingDeltas.map(d => ({ ...d })),
+                {
+                  key: deltaKey,
+                  fromStep: remoteSteps,
+                  toStep: delta.toStep,
+                  fromHash: remoteEntry.contentHash || '',
+                  toHash: delta.toHash,
+                  size: deltaLen,
+                  genCount: delta.genCount,
+                  execCount: delta.execCount,
+                  parentCount: delta.parentCount,
+                  battleCount: delta.battleCount
+                }
+              ];
+              nextManifest.entries[key] = updatedEntry;
+              delete localBaseOverrides[key];
+              if (delta.rowIndex) pendingRowIndexSaves.set(convId, delta.rowIndex);
+              const addedSteps = Math.max(0, delta.toStep - remoteSteps);
+              const savedPct = fullWireBytes > 0 ? Math.max(0, Math.round((1 - deltaLen / fullWireBytes) * 100)) : 0;
+              const exactTag = delta.exactDiff ? ', exact' : '';
+              this.log(`↑ Delta ${key}: +${addedSteps} new message step(s) (${fmtSize(deltaLen)} vs ${fmtSize(fullWireBytes)} full, saved ${savedPct}%${exactTag})`);
+              continue;
+            }
           }
         }
 

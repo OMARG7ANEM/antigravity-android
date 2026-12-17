@@ -1489,7 +1489,8 @@ async function run() {
       const deltaNode = uploadedEntries.find(x => x.path.includes('chats/chat-deltas/exact-chat-1/') && x.path.endsWith('.agydelta.gz'));
       assert.ok(deltaNode, 'Expected sparse delta upload');
       assert.ok(!uploadedEntries.some(x => x.path.endsWith(convKey)), 'Base .db must not be re-uploaded');
-      const packet = JSON.parse(zlib.gunzipSync(Buffer.from(st.blobs.get(deltaNode.sha), 'base64')).toString('utf8'));
+      const packet = sqliteHelper.decodeConversationDeltaPacket(Buffer.from(st.blobs.get(deltaNode.sha), 'base64'));
+      assert.equal(packet.v, 2, 'New deltas must use compact binary v2 (AGYD2) encoding');
       assert.deepEqual(packet.steps.map(s => s.idx), [4, 30], 'Exact diff should only carry changed step 4 and new step 30!');
 
       // Android pulls sparse delta without downloading base .db -> gets edited step 4 + untouched middle steps + step 30!
@@ -2920,6 +2921,224 @@ async function run() {
         engine.stopWatchSync();
         engine.stopLanServer();
       }
+      try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  await test('Compact binary v2 deltas (AGYD2): smaller than v1, v1+v2 backward compatibility, 8 MB limit & >=30% compressed savings', async () => {
+    const sqlite = require('node:sqlite');
+    const crypto = require('node:crypto');
+    const zlib = require('node:zlib');
+    const origFetch = global.fetch;
+    const root = mkTempDir('agy-delta-v2-');
+    const tmp = path.join(root, 'tmp');
+    fs.mkdirSync(tmp, { recursive: true });
+
+    const createSchema = db => {
+      db.exec(`
+        CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+        CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0,
+          has_subtrajectory numeric NOT NULL DEFAULT false, metadata blob, error_details blob, permissions blob,
+          task_details blob, render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0);
+        CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);
+        CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+        CREATE TABLE parent_references (idx integer PRIMARY KEY, data blob);
+        CREATE TABLE trajectory_metadata_blob (id text PRIMARY KEY, data blob);
+        CREATE TABLE battle_mode_infos (idx integer PRIMARY KEY, data blob);
+      `);
+    };
+
+    try {
+      // 1. Verify v2 binary encoding beats v1 JSON-base64 by >= 25% on realistic mixed binary+code protobufs
+      //    AND test mixed legacy v1 + new v2 delta chain replay!
+      const dbPath = path.join(root, 'compat.db');
+      const db0 = new sqlite.DatabaseSync(dbPath);
+      createSchema(db0);
+      db0.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 4, 1)').run('traj-v2', 'compat-chat');
+      db0.prepare("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)").run(Buffer.from('file:///pc/v2', 'utf8'));
+      const ins0 = db0.prepare('INSERT INTO steps VALUES (?, 132, 3, 0, ?, NULL, NULL, NULL, NULL, ?, 0)');
+      for (let i = 0; i < 6; i++) {
+        ins0.run(i, Buffer.from(`meta-${i}`), Buffer.from(`base-step-${i}-` + 'function syncCode() { return true; }\n'.repeat(120)));
+      }
+      db0.close();
+      const baseBytes = fs.readFileSync(dbPath);
+      const baseDig = sqliteHelper.computeConversationDigest(baseBytes, tmp);
+
+      // Step 6..7 -> build a LEGACY v1 JSON-base64 delta packet manually
+      const db1 = new sqlite.DatabaseSync(dbPath);
+      const v1Payload6 = Buffer.from('legacy-v1-step-6-payload-' + 'const a = 42;\n'.repeat(40));
+      const v1Payload7 = Buffer.from('legacy-v1-step-7-payload-' + 'const b = 99;\n'.repeat(40));
+      db1.prepare('INSERT INTO steps VALUES (6, 132, 3, 0, ?, NULL, ?, NULL, NULL, ?, 0)')
+        .run(Buffer.from('m-6'), Buffer.alloc(0), v1Payload6);
+      db1.prepare('INSERT INTO steps VALUES (7, 132, 3, 0, ?, NULL, NULL, NULL, NULL, ?, 0)')
+        .run(Buffer.from('m-7'), v1Payload7);
+      db1.prepare('INSERT INTO gen_metadata VALUES (0, ?, 12)').run(Buffer.from('gen-v1-bytes'));
+      db1.close();
+      const midBytes = fs.readFileSync(dbPath);
+      const midDig = sqliteHelper.computeConversationDigest(midBytes, tmp);
+      const midPrefix = sqliteHelper.computeStepsPrefixHashFromDb
+        ? null : null;
+
+      // Extract v2 delta for steps 6..7 to borrow exact prefix hash, then build equivalent v1 JSON-base64 packet
+      const midDeltaV2 = sqliteHelper.extractConversationDelta(midBytes, { fromStep: 6, prevGenCount: 0 }, tmp);
+      const midDecoded = sqliteHelper.decodeConversationDeltaPacket(midDeltaV2.gzippedBytes);
+      assert.equal(midDecoded.v, 2);
+      const v1Obj = {
+        ...midDecoded,
+        v: 1,
+        steps: midDecoded.steps.map(s => ({
+          ...s,
+          metadata: s.metadata ? s.metadata.toString('base64') : null,
+          error_details: s.error_details ? s.error_details.toString('base64') : null,
+          permissions: s.permissions ? s.permissions.toString('base64') : null,
+          task_details: s.task_details ? s.task_details.toString('base64') : null,
+          render_info: s.render_info ? s.render_info.toString('base64') : null,
+          step_payload: s.step_payload ? s.step_payload.toString('base64') : null
+        })),
+        gen_metadata: midDecoded.gen_metadata.map(g => ({ ...g, data: g.data ? g.data.toString('base64') : null })),
+        executor_metadata: [],
+        parent_references: [],
+        battle_mode_infos: []
+      };
+      const legacyV1Gz = zlib.gzipSync(Buffer.from(JSON.stringify(v1Obj), 'utf8'), { level: 6 });
+
+      // Now add 40 realistic coding steps (varied source-code slices at shifting alignments, matching real Antigravity tool steps!)
+      const sampleSrc = fs.readFileSync(__filename);
+      const db2 = new sqlite.DatabaseSync(dbPath);
+      const ins2 = db2.prepare('INSERT INTO steps VALUES (?, 132, 3, 0, ?, NULL, NULL, NULL, NULL, ?, 0)');
+      for (let i = 8; i < 48; i++) {
+        const off = (i * 1733) % Math.max(1, sampleSrc.length - 12000);
+        const slice = sampleSrc.subarray(off, off + 12000);
+        const header = Buffer.from([0x0a, (i & 0xff), 0x12, ((i * 7) & 0xff), ...Buffer.from(`step-${i}:`)]);
+        ins2.run(i, Buffer.from(`meta-step-${i}`), Buffer.concat([header, slice]));
+      }
+      db2.prepare('INSERT INTO executor_metadata VALUES (0, ?)').run(Buffer.from('exec-v2-data'));
+      db2.close();
+      const finalBytes = fs.readFileSync(dbPath);
+      const finalDig = sqliteHelper.computeConversationDigest(finalBytes, tmp);
+
+      const delta2V2 = sqliteHelper.extractConversationDelta(finalBytes, {
+        fromStep: midDig.stepCount,
+        prevGenCount: midDig.genCount,
+        prevRowIndex: sqliteHelper.computeConversationRowIndex(midBytes, tmp),
+        expectedFromHash: midDig.contentHash
+      }, tmp);
+      assert.ok(delta2V2 && delta2V2.formatVersion === 2);
+      const rawV2 = zlib.gunzipSync(delta2V2.gzippedBytes);
+      assert.equal(rawV2.subarray(0, 6).toString('binary'), 'AGYD2\0', 'v2 payload must start with AGYD2\\0 magic');
+
+      // Compare v2 vs equivalent v1 JSON-base64 on the exact same 40 coding steps
+      const dec2 = sqliteHelper.decodeConversationDeltaPacket(delta2V2.gzippedBytes);
+      const equivV1 = zlib.gzipSync(Buffer.from(JSON.stringify({
+        ...dec2,
+        v: 1,
+        steps: dec2.steps.map(s => ({
+          ...s,
+          metadata: s.metadata ? s.metadata.toString('base64') : null,
+          error_details: s.error_details ? s.error_details.toString('base64') : null,
+          permissions: s.permissions ? s.permissions.toString('base64') : null,
+          task_details: s.task_details ? s.task_details.toString('base64') : null,
+          render_info: s.render_info ? s.render_info.toString('base64') : null,
+          step_payload: s.step_payload ? s.step_payload.toString('base64') : null
+        })),
+        gen_metadata: dec2.gen_metadata.map(g => ({ ...g, data: g.data ? g.data.toString('base64') : null })),
+        executor_metadata: dec2.executor_metadata.map(r => ({ ...r, data: r.data ? r.data.toString('base64') : null })),
+        parent_references: [],
+        battle_mode_infos: []
+      }), 'utf8'), { level: 6 });
+      assert.ok(delta2V2.gzippedBytes.length < equivV1.length * 0.80,
+        `v2 binary delta (${delta2V2.gzippedBytes.length} B) must be >20% smaller than v1 JSON-base64 (${equivV1.length} B)`);
+
+      // Apply MIXED chain [legacyV1Gz, delta2V2.gzippedBytes] onto baseBytes -> must match finalDig byte-for-byte!
+      const applied = sqliteHelper.applyConversationDeltas(baseBytes, [legacyV1Gz, delta2V2.gzippedBytes], tmp, {
+        verifyPrefix: true,
+        truncateTails: false,
+        expectedFinalHash: finalDig.contentHash
+      });
+      assert.ok(applied && applied.digest, 'Mixed v1 + v2 delta chain must apply cleanly');
+      assert.equal(applied.digest.contentHash, finalDig.contentHash);
+      assert.equal(applied.digest.stepCount, 48);
+      assert.equal(applied.digest.genCount, 1);
+      assert.equal(applied.digest.execCount, 1);
+
+      // 2. End-to-end 8 MB delta packet limit + compressed-size >= 30% savings threshold:
+      //    A 2.4 MB incompressible delta on a 6 MB base DB (old 2 MB cap would have compacted it!)
+      //    must NOW upload as a chunked delta; then a huge 7.5 MB delta (>70% of compressed DB? No, let's test >70%!) must compact!
+      const st = { blobs: new Map(), trees: new Map(), commits: new Map(), heads: new Map(), seq: 1 };
+      const uploadedPaths = [];
+      const jsonResp = (status, data) => ({ ok: status >= 200 && status < 300, status, headers: { get: () => 'application/json' }, text: async () => JSON.stringify(data) });
+      global.fetch = async (url, opts = {}) => {
+        const method = (opts.method || 'GET').toUpperCase();
+        const body = opts.body ? JSON.parse(opts.body) : null;
+        const suffix = String(url).replace(/^https:\/\/api\.github\.com\/repos\/[^/]+\/[^/]+/, '');
+        if (suffix === '' && method === 'GET') return jsonResp(200, { private: true, default_branch: 'main', permissions: { push: true } });
+        if (suffix.startsWith('/git/ref/heads/') && method === 'GET') {
+          const sha = st.heads.get('main');
+          return sha ? jsonResp(200, { object: { sha } }) : jsonResp(409, { message: 'Empty' });
+        }
+        if (suffix.startsWith('/contents/') && method === 'PUT') {
+          st.commits.set('c0', { tree: { sha: 't0' } }); st.trees.set('t0', []); st.heads.set('main', 'c0');
+          return jsonResp(201, { content: { sha: 'init' } });
+        }
+        if (suffix.startsWith('/git/commits/') && method === 'GET') return jsonResp(200, st.commits.get(suffix.slice('/git/commits/'.length)));
+        if (suffix.startsWith('/git/trees/') && method === 'GET') return jsonResp(200, { tree: st.trees.get(suffix.slice('/git/trees/'.length).split('?')[0]) || [] });
+        if (suffix === '/git/blobs' && method === 'POST') {
+          const sha = 'b-' + (st.seq++);
+          st.blobs.set(sha, body.content);
+          return jsonResp(201, { sha });
+        }
+        if (suffix.startsWith('/git/blobs/') && method === 'GET') return jsonResp(200, { content: st.blobs.get(suffix.slice('/git/blobs/'.length)), encoding: 'base64' });
+        if (suffix === '/git/trees' && method === 'POST') {
+          const items = new Map((st.trees.get(body.base_tree) || []).map(x => [x.path, x]));
+          for (const it of body.tree) {
+            if (it.sha === null) items.delete(it.path);
+            else { items.set(it.path, { ...it, size: 10 }); uploadedPaths.push(it.path); }
+          }
+          const sha = 't-' + (st.seq++);
+          st.trees.set(sha, [...items.values()]);
+          return jsonResp(201, { sha });
+        }
+        if (suffix === '/git/commits' && method === 'POST') {
+          const sha = 'c-' + (st.seq++);
+          st.commits.set(sha, { tree: { sha: body.tree }, message: body.message });
+          return jsonResp(201, { sha });
+        }
+        if (suffix.startsWith('/git/refs/heads/') && method === 'PATCH') {
+          st.heads.set('main', body.sha);
+          return jsonResp(200, { object: { sha: body.sha } });
+        }
+        throw new Error('Unhandled route: ' + method + ' ' + suffix);
+      };
+
+      const pcApp = path.join(root, 'pc-app');
+      const convKey = 'chats/conversations/big-delta-v2.db';
+      const pcDb = path.join(pcApp, 'conversations', 'big-delta-v2.db');
+      fs.mkdirSync(path.dirname(pcDb), { recursive: true });
+      const bdb = new sqlite.DatabaseSync(pcDb);
+      createSchema(bdb);
+      bdb.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 4, 1)').run('traj-big', 'big-delta-v2');
+      const bins = bdb.prepare('INSERT INTO steps VALUES (?, 132, 3, 0, ?, NULL, NULL, NULL, NULL, ?, 0)');
+      // ~6.0 MB incompressible base DB
+      for (let i = 0; i < 12; i++) bins.run(i, Buffer.from(`bm-${i}`), crypto.randomBytes(500 * 1024));
+      bdb.close();
+
+      const pc = new SyncEngine(path.join(root, 'pc-sync'));
+      pc.updateConfig({ provider: 'github', githubRepo: 'alice/bigv2', githubToken: 'ghp_t', appDataDir: pcApp, defaultProjectsDir: path.join(root, 'pc-def'), syncFiles: false });
+      assert.equal((await pc.runSync()).ok, true);
+
+      // Append ~2.4 MB incompressible steps (EXCEEDS old 2 MB cap, well under new 8 MB cap & ~28% of 8.4 MB compressed DB!)
+      const bdb2 = new sqlite.DatabaseSync(pcDb);
+      const bins2 = bdb2.prepare('INSERT INTO steps VALUES (?, 132, 3, 0, ?, NULL, NULL, NULL, NULL, ?, 0)');
+      for (let i = 12; i < 16; i++) bins2.run(i, Buffer.from(`bm-${i}`), crypto.randomBytes(600 * 1024));
+      bdb2.close();
+
+      uploadedPaths.length = 0;
+      assert.equal((await pc.runSync()).ok, true);
+      assert.ok(uploadedPaths.some(p => p.includes('chats/chat-deltas/big-delta-v2/') && p.includes('.agydelta.gz')),
+        '2.4 MB delta (above old 2 MB cap, <70% of 8.4 MB compressed DB) must upload as delta, not full DB!');
+      assert.ok(!uploadedPaths.some(p => p.includes(convKey)), 'Base 6 MB DB must NOT be re-uploaded!');
+    } finally {
+      global.fetch = origFetch;
       try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
     }
   });

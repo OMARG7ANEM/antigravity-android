@@ -63,8 +63,8 @@ public final class SyncManager {
     private static final String TAG = "SyncManager";
     private static final int MAX_LOG_LINES = 120;
     private static final int DELTA_MAX_CHAIN = 30;
-    private static final long DELTA_MAX_CHAIN_BYTES = 4L * 1024L * 1024L;
-    private static final int DELTA_MAX_PACKET_BYTES = 2 * 1024 * 1024;
+    private static final long DELTA_MAX_CHAIN_BYTES = 16L * 1024L * 1024L;
+    private static final int DELTA_MAX_PACKET_BYTES = 8 * 1024 * 1024;
 
     private static final class PendingConflict {
         final String id;
@@ -2331,38 +2331,44 @@ public final class SyncManager {
                             remoteEntry.contentHash,
                             tempDir
                     );
-                    if (delta != null
-                            && delta.gzippedBytes.length <= DELTA_MAX_PACKET_BYTES
-                            && delta.gzippedBytes.length < (localBytes.length * 45L) / 100L) {
-                        int seq = existingDeltas.size() + 1;
-                        String deltaKey = SyncPathRules.makeChatDeltaKey(key, seq, remoteSteps, delta.toStep, delta.toHash);
-                        uploads.put(deltaKey, delta.gzippedBytes);
+                    if (delta != null && delta.gzippedBytes.length <= DELTA_MAX_PACKET_BYTES) {
+                        long fullWireBytes = localBytes.length < 32 * 1024
+                                ? localBytes.length
+                                : Math.min((long) localBytes.length, SqliteSyncHelper.measureGzipSize(localBytes));
+                        if (delta.gzippedBytes.length <= (fullWireBytes * 70L) / 100L) {
+                            int seq = existingDeltas.size() + 1;
+                            String deltaKey = SyncPathRules.makeChatDeltaKey(key, seq, remoteSteps, delta.toStep, delta.toHash);
+                            uploads.put(deltaKey, delta.gzippedBytes);
 
-                        // Preserve untouched base .db's sha256/encoding/chunks on remote; append delta!
-                        SyncManifest.Entry updated = remoteEntry.copy();
-                        if (updated.baseStepCount <= 0) updated.baseStepCount = remoteSteps;
-                        updated.contentHash = delta.toHash;
-                        updated.stepCount = delta.toStep;
-                        updated.genCount = delta.genCount;
-                        updated.execCount = delta.execCount;
-                        updated.parentCount = delta.parentCount;
-                        updated.battleCount = delta.battleCount;
-                        updated.size = localBytes.length;
-                        updated.mtimeMs = System.currentTimeMillis();
-                        updated.deviceId = cfg.deviceId;
-                        updated.deltas.add(new SyncManifest.ChatDeltaRef(
-                                deltaKey, remoteSteps, delta.toStep,
-                                remoteEntry.contentHash, delta.toHash, delta.gzippedBytes.length,
-                                delta.genCount, delta.execCount, delta.parentCount, delta.battleCount));
-                        nextManifest.entries.put(key, updated);
-                        localBaseOverrides.remove(key);
-                        if (delta.rowIndex != null) pendingRowIndexSaves.put(convId, delta.rowIndex);
-                        int addedSteps = Math.max(0, delta.toStep - remoteSteps);
-                        String exactTag = delta.exactDiff ? ", exact" : "";
-                        appendLog("↑ Delta " + key + ": +" + addedSteps + " new message step(s) ("
-                                + SyncHttp.formatBytes(delta.gzippedBytes.length) + " instead of "
-                                + SyncHttp.formatBytes(localBytes.length) + exactTag + ")");
-                        continue;
+                            // Preserve untouched base .db's sha256/encoding/chunks on remote; append delta!
+                            SyncManifest.Entry updated = remoteEntry.copy();
+                            if (updated.baseStepCount <= 0) updated.baseStepCount = remoteSteps;
+                            updated.contentHash = delta.toHash;
+                            updated.stepCount = delta.toStep;
+                            updated.genCount = delta.genCount;
+                            updated.execCount = delta.execCount;
+                            updated.parentCount = delta.parentCount;
+                            updated.battleCount = delta.battleCount;
+                            updated.size = localBytes.length;
+                            updated.mtimeMs = System.currentTimeMillis();
+                            updated.deviceId = cfg.deviceId;
+                            updated.deltas.add(new SyncManifest.ChatDeltaRef(
+                                    deltaKey, remoteSteps, delta.toStep,
+                                    remoteEntry.contentHash, delta.toHash, delta.gzippedBytes.length,
+                                    delta.genCount, delta.execCount, delta.parentCount, delta.battleCount));
+                            nextManifest.entries.put(key, updated);
+                            localBaseOverrides.remove(key);
+                            if (delta.rowIndex != null) pendingRowIndexSaves.put(convId, delta.rowIndex);
+                            int addedSteps = Math.max(0, delta.toStep - remoteSteps);
+                            int savedPct = fullWireBytes > 0
+                                    ? (int) Math.max(0L, Math.round((1.0 - (delta.gzippedBytes.length / (double) fullWireBytes)) * 100.0))
+                                    : 0;
+                            String exactTag = delta.exactDiff ? ", exact" : "";
+                            appendLog("↑ Delta " + key + ": +" + addedSteps + " new message step(s) ("
+                                    + SyncHttp.formatBytes(delta.gzippedBytes.length) + " vs "
+                                    + SyncHttp.formatBytes(fullWireBytes) + " full, saved " + savedPct + "%" + exactTag + ")");
+                            continue;
+                        }
                     }
                 }
 

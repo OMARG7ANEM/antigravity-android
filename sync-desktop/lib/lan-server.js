@@ -28,6 +28,7 @@ const {
   computeConversationRowIndex,
   saveConversationRowIndex,
   deleteConversationRowIndex,
+  measureGzipSize,
   extractConversationDelta,
   applyConversationDeltas,
   updateConversationSummaryStepCount
@@ -520,7 +521,10 @@ class LanSyncServer {
         fromStep: Number(body.fromStep || 0),
         expectedFromHash: String(body.fromHash || '')
       }, this.engine.configStore.tempDir);
-      if (!delta || !delta.gzippedBytes || delta.gzippedBytes.length >= Math.floor(bytes.length * 0.5)) {
+      const fullWireBytes = bytes.length < GZIP_MIN_BYTES
+        ? bytes.length
+        : Math.min(bytes.length, measureGzipSize(bytes));
+      if (!delta || !delta.gzippedBytes || delta.gzippedBytes.length > Math.floor(fullWireBytes * 0.70)) {
         res.writeHead(204);
         res.end();
         return;
