@@ -7,6 +7,8 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.NetworkInfo;
 import android.net.Uri;
 import android.os.Build;
@@ -26,6 +28,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -119,11 +125,15 @@ public final class SyncManager {
     private final File tempDir;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean cancelRequested = new AtomicBoolean(false);
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
     private volatile ScheduledFuture<?> autoSyncTask;
     private volatile ScheduledFuture<?> watchSyncTask;
+    private volatile ScheduledFuture<?> lanNotifyDebounceTask;
     private volatile FileObserver convObserver;
+    private volatile DatagramSocket lanNotifySocket;
+    private volatile Thread lanNotifyThread;
     private volatile int watchBusyRetries = 0;
     private volatile long lastSyncFinishMs = 0L;
     private volatile EventListener listener;
@@ -274,31 +284,37 @@ public final class SyncManager {
             autoSyncTask = null;
         }
         SyncConfig cfg = SyncConfig.load(appContext);
+        SyncJobService.scheduleOrCancel(appContext, cfg);
         if (!cfg.autoSyncEnabled) {
             rescheduleWatchSync();
             return;
         }
         long minutes = Math.max(1, cfg.autoSyncIntervalMinutes);
-        appendLog("Auto-sync scheduled every " + minutes + " min (" + cfg.provider + " + project repos)");
+        appendLog("Auto-sync scheduled every " + minutes + " min (" + cfg.provider + " + project repos + JobScheduler)");
         autoSyncTask = scheduler.scheduleWithFixedDelay(new Runnable() {
             @Override
             public void run() {
-                try {
-                    SyncConfig latest = SyncConfig.load(appContext);
-                    if (!latest.autoSyncEnabled) return;
-                    if (!SyncConfig.PROVIDER_FILE.equals(latest.provider) && !isNetworkConnected()) {
-                        appendLog("Auto-sync skipped: offline");
-                        return;
-                    }
-                    if (!running.get()) {
-                        runSyncInternal(SyncPlanner.DIR_BIDIRECTIONAL, false, true, false, null, false);
-                    }
-                } catch (Throwable t) {
-                    Log.w(TAG, "Auto-sync cycle error: " + t.getMessage());
-                }
+                runBackgroundAutoSyncBlocking();
             }
         }, minutes, minutes, TimeUnit.MINUTES);
         rescheduleWatchSync();
+    }
+
+    /** Shared background auto-sync entrypoint invoked by both in-process timer and Android JobScheduler. */
+    public void runBackgroundAutoSyncBlocking() {
+        try {
+            SyncConfig latest = SyncConfig.load(appContext);
+            if (!latest.autoSyncEnabled) return;
+            if (!SyncConfig.PROVIDER_FILE.equals(latest.provider) && !isNetworkConnected()) {
+                appendLog("Auto-sync skipped: offline");
+                return;
+            }
+            if (!running.get()) {
+                runSyncInternal(SyncPlanner.DIR_BIDIRECTIONAL, false, true, false, null, false);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Auto-sync cycle error: " + t.getMessage());
+        }
     }
 
     public synchronized void stopAutoSync() {
@@ -307,6 +323,68 @@ public final class SyncManager {
             autoSyncTask = null;
         }
         stopWatchSync();
+        stopLanNotifyListener();
+    }
+
+    /** Immediately cancels an active sync, aborting any in-flight HTTP/LAN sockets and pending conflict prompts. */
+    public JSONObject cancelSync() {
+        JSONObject resp = new JSONObject();
+        try {
+            if (!running.get()) {
+                resp.put("ok", true);
+                resp.put("message", "No sync is currently running");
+                return resp;
+            }
+            cancelRequested.set(true);
+            PendingConflict pc = activeConflict;
+            if (pc != null) {
+                try {
+                    JSONObject cancelRes = new JSONObject();
+                    cancelRes.put("choice", "skip");
+                    cancelRes.put("cancelled", true);
+                    pc.resolution = cancelRes;
+                } catch (Exception ignored) {
+                }
+                activeConflict = null;
+                pc.latch.countDown();
+            }
+            SyncHttp.abortActiveRequests();
+            LanSyncProvider.abortActiveSockets();
+            appendLog("[WARN] Cancellation requested — stopping active transfer...");
+            resp.put("ok", true);
+            resp.put("message", "Cancelling active sync...");
+        } catch (Exception e) {
+            putError(resp, e.getMessage());
+        }
+        return resp;
+    }
+
+    /** Applies a 1-tap pairing code from PC (agysync://pair?u=...&s=...&n=...) and tests LAN connection. */
+    public JSONObject applyLanPairCode(String rawCode) {
+        JSONObject resp = new JSONObject();
+        try {
+            LanSyncProvider.PairCodeInfo parsed = LanSyncProvider.parsePairCode(rawCode);
+            if (parsed == null) {
+                putError(resp, "Invalid pairing code (copy the agysync://pair?... code from PC Sync Settings)");
+                return resp;
+            }
+            SyncConfig cfg = SyncConfig.load(appContext);
+            cfg.lanSyncEnabled = true;
+            cfg.lanPeerUrl = parsed.url;
+            cfg.lanSyncSecret = parsed.secret;
+            cfg.lanSyncProjects = true;
+            cfg.save(appContext);
+            rescheduleAutoSync();
+            appendLog("[LAN] Paired with " + (parsed.deviceName.isEmpty() ? parsed.url : parsed.deviceName) + " — testing connection...");
+            resp.put("ok", true);
+            resp.put("config", cfg.toPublicJson());
+            resp.put("message", "Paired with " + (parsed.deviceName.isEmpty() ? parsed.url : parsed.deviceName));
+            emitEvent("config_updated", resp);
+            testLanConnectionAsync();
+        } catch (Exception e) {
+            putError(resp, "Failed applying pair code: " + e.getMessage());
+        }
+        return resp;
     }
 
     /**
@@ -316,7 +394,11 @@ public final class SyncManager {
     @SuppressWarnings("deprecation")
     public synchronized void rescheduleWatchSync() {
         stopWatchSync();
+        stopLanNotifyListener();
         SyncConfig cfg = SyncConfig.load(appContext);
+        if (cfg.watchSyncEnabled && cfg.lanSyncEnabled && cfg.hasLanPeerConfigured()) {
+            startLanNotifyListener();
+        }
         if (!cfg.watchSyncEnabled || !cfg.syncChats) return;
         final File convDir = new File(runtimePaths.getAppDataDir(), "conversations");
         if (!convDir.isDirectory()) return;
@@ -390,6 +472,91 @@ public final class SyncManager {
             convObserver = null;
         }
         watchBusyRetries = 0;
+    }
+
+    /** Listens for tiny UDP change notifications from the PC on Home Wi-Fi and triggers an instant LAN pull. */
+    private synchronized void startLanNotifyListener() {
+        stopLanNotifyListener();
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                DatagramSocket sock = null;
+                try {
+                    sock = new DatagramSocket(null);
+                    sock.setReuseAddress(true);
+                    sock.bind(new InetSocketAddress(LanSyncProvider.LAN_DISCOVERY_PORT));
+                    sock.setSoTimeout(3000);
+                    lanNotifySocket = sock;
+                    byte[] buf = new byte[2048];
+                    while (!Thread.currentThread().isInterrupted() && lanNotifySocket == sock) {
+                        try {
+                            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                            sock.receive(pkt);
+                            String text = new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8).trim();
+                            if (!text.startsWith("{")) continue;
+                            JSONObject obj = new JSONObject(text);
+                            if (!"antigravity-lan-notify".equals(obj.optString("service", ""))) continue;
+                            final String scope = obj.optString("scope", "chats");
+                            final String proj = obj.optString("project", "");
+                            final String peer = obj.optString("deviceName", "PC");
+                            if (running.get() || (System.currentTimeMillis() - lastSyncFinishMs) < 3000L) continue;
+                            scheduleLanNotifySync(scope, proj, peer);
+                        } catch (java.net.SocketTimeoutException ignored) {
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (sock != null) {
+                        try { sock.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        }, "agy-lan-notify");
+        t.setDaemon(true);
+        lanNotifyThread = t;
+        t.start();
+    }
+
+    private synchronized void scheduleLanNotifySync(final String scope, final String projectName, final String peerName) {
+        if (lanNotifyDebounceTask != null) {
+            lanNotifyDebounceTask.cancel(false);
+            lanNotifyDebounceTask = null;
+        }
+        lanNotifyDebounceTask = scheduler.schedule(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (running.get()) return;
+                    SyncConfig cfg = SyncConfig.load(appContext);
+                    if (!cfg.lanSyncEnabled || !cfg.hasLanPeerConfigured() || !isOnWifi()) return;
+                    if ("project".equals(scope) && projectName != null && !projectName.isEmpty() && cfg.lanSyncProjects) {
+                        appendLog("[LAN Live] " + peerName + " updated " + projectName + " — pulling over Wi-Fi...");
+                        runSyncInternal(SyncPlanner.DIR_BIDIRECTIONAL, false, true, false, projectName, false);
+                    } else if (cfg.syncChats) {
+                        appendLog("[LAN Live] " + peerName + " updated chats — pulling over Wi-Fi...");
+                        runSyncInternal(SyncPlanner.DIR_BIDIRECTIONAL, false, true, false, null, true);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }, 2000L, TimeUnit.MILLISECONDS);
+    }
+
+    private synchronized void stopLanNotifyListener() {
+        if (lanNotifyDebounceTask != null) {
+            lanNotifyDebounceTask.cancel(false);
+            lanNotifyDebounceTask = null;
+        }
+        DatagramSocket s = lanNotifySocket;
+        lanNotifySocket = null;
+        if (s != null) {
+            try { s.close(); } catch (Throwable ignored) {}
+        }
+        Thread t = lanNotifyThread;
+        lanNotifyThread = null;
+        if (t != null) {
+            try { t.interrupt(); } catch (Throwable ignored) {}
+        }
     }
 
     private void postSyncNotification(String title, String body) {
@@ -996,6 +1163,7 @@ public final class SyncManager {
             putError(res, "Sync is already in progress");
             return res;
         }
+        cancelRequested.set(false);
         String normDir = SyncPlanner.normalizeDirection(direction);
         SyncConfig cfg = SyncConfig.load(appContext);
         SyncManifest.LocalState state = SyncManifest.LocalState.load(stateFile);
@@ -1058,7 +1226,7 @@ public final class SyncManager {
                 }
             }
 
-            // Phase 2: Dedicated Per-Project GitHub Repositories (re-evaluated after registry merge!)
+            // Phase 2: Dedicated Per-Project Repositories (Wi-Fi Only guard + LAN Fast-Sync + parallel GitHub fallback)
             List<SyncConfig.ProjectMapping> dedicatedTargets = chatsOnly
                     ? new ArrayList<SyncConfig.ProjectMapping>()
                     : collectDedicatedProjects(cfg, projectFilter);
@@ -1066,9 +1234,35 @@ public final class SyncManager {
                 throw new IOException("Project '" + projectFilter + "' not found or has no dedicated GitHub repo configured");
             }
 
+            if (!dedicatedTargets.isEmpty() && cfg.wifiOnlyProjects && !isOnWifi()) {
+                appendLog("[Skip] On mobile/metered data — skipped " + dedicatedTargets.size()
+                        + " project repo(s) (Wi-Fi Only for Projects is enabled)");
+                dedicatedTargets.clear();
+            }
+
+            // Check if PC LAN Fast-Sync is reachable for instant 30-80 MB/s project transfers!
+            LanSyncProvider activeLanForProjects = null;
+            if (!dedicatedTargets.isEmpty() && cfg.hasLanPeerConfigured() && cfg.lanSyncProjects && isOnWifi()) {
+                LanSyncProvider probe = new LanSyncProvider(cfg);
+                LanSyncProvider.PingResult pr = probe.pingFast(1200);
+                if (pr.ok && pr.supportsProjectSync) {
+                    activeLanForProjects = probe;
+                    appendLog("[LAN] Syncing project files directly with " + pr.deviceName + " over Wi-Fi (" + pr.latencyMs + " ms)");
+                }
+            }
+
+            // Prefetch GitHub branch HEADs in parallel when using cloud GitHub for >1 project
+            Map<String, GitRepoSyncHelper.PrefetchedHead> prefetchedHeads =
+                    (activeLanForProjects == null && dedicatedTargets.size() > 1)
+                            ? GitRepoSyncHelper.prefetchProjectHeads(cfg, dedicatedTargets, cancelRequested)
+                            : new HashMap<String, GitRepoSyncHelper.PrefetchedHead>();
+
             Map<String, File> projectRoots = scanner.resolveProjectRoots(cfg);
             File saveBaseDir = cfg.effectiveProjectsSaveDir(runtimePaths.getProjectsDir());
             for (int i = 0; i < dedicatedTargets.size(); i++) {
+                if (cancelRequested.get()) {
+                    throw new IOException("Sync cancelled by user");
+                }
                 SyncConfig.ProjectMapping proj = dedicatedTargets.get(i);
                 File projDir = projectRoots.get(proj.name);
                 if (projDir == null) {
@@ -1079,16 +1273,47 @@ public final class SyncManager {
                 }
 
                 String projDirMode = effectiveProjectDirection(normDir, proj.syncDirection);
-                appendLog((dryRun ? "[Preview] " : "[Repo] ")
-                        + proj.name + " (" + proj.githubRepo + "@" + proj.githubBranch
-                        + (!SyncPlanner.DIR_BIDIRECTIONAL.equals(projDirMode) ? " • " + projDirMode : "") + ")");
-                emitProgress("Syncing " + proj.name + " (" + (i + 1) + "/" + dedicatedTargets.size() + ")...",
-                        i + 1, dedicatedTargets.size());
-
                 SyncManifest.ProjectState pState = state.getOrCreateProjectState(proj.name);
-                JSONObject pRes = GitRepoSyncHelper.syncSingleProject(
-                        cfg, proj, projDir, scanner, pState, projDirMode, dryRun,
-                        createRichProgressCallback());
+                JSONObject pRes = null;
+
+                if (activeLanForProjects != null) {
+                    appendLog((dryRun ? "[Preview] " : "[LAN Repo] ")
+                            + proj.name + " (direct Wi-Fi"
+                            + (!SyncPlanner.DIR_BIDIRECTIONAL.equals(projDirMode) ? " • " + projDirMode : "") + ")");
+                    emitProgress("LAN syncing " + proj.name + " (" + (i + 1) + "/" + dedicatedTargets.size() + ")...",
+                            i + 1, dedicatedTargets.size());
+                    pRes = activeLanForProjects.syncSingleProjectOverLan(
+                            cfg, proj, projDir, scanner, pState, projDirMode, dryRun,
+                            createRichProgressCallback(), cancelRequested);
+                    if (!pRes.optBoolean("ok", false) && !pRes.optBoolean("cancelled", false)
+                            && (pRes.optBoolean("lanFallback", false) || cfg.lanFallbackToCloud)) {
+                        appendLog("[LAN] Falling back to GitHub for " + proj.name + " (" + pRes.optString("error", "") + ")");
+                        pRes = null;
+                    }
+                }
+
+                if (pRes == null) {
+                    appendLog((dryRun ? "[Preview] " : "[Repo] ")
+                            + proj.name + " (" + proj.githubRepo + "@" + proj.githubBranch
+                            + (!SyncPlanner.DIR_BIDIRECTIONAL.equals(projDirMode) ? " • " + projDirMode : "") + ")");
+                    emitProgress("Syncing " + proj.name + " (" + (i + 1) + "/" + dedicatedTargets.size() + ")...",
+                            i + 1, dedicatedTargets.size());
+                    pRes = GitRepoSyncHelper.syncSingleProject(
+                            cfg, proj, projDir, scanner, pState, projDirMode, dryRun,
+                            createRichProgressCallback(),
+                            prefetchedHeads.get(proj.name),
+                            cancelRequested,
+                            dryRun ? null : new GitRepoSyncHelper.CheckpointCallback() {
+                                @Override
+                                public void onCheckpoint() {
+                                    state.save(stateFile);
+                                }
+                            });
+                }
+
+                if (pRes.optBoolean("cancelled", false) || cancelRequested.get()) {
+                    throw new IOException("Sync cancelled by user");
+                }
                 projectResults.put(pRes);
 
                 if (pRes.optBoolean("ok", false)) {
@@ -1173,6 +1398,7 @@ public final class SyncManager {
             progressCurrent = 0;
             progressTotal = 0;
             activeConflict = null;
+            cancelRequested.set(false);
             lastSyncFinishMs = System.currentTimeMillis();
             running.set(false);
         }
@@ -1773,9 +1999,24 @@ public final class SyncManager {
         }
         emitProgress("Connecting to " + cfg.provider + "...", 0, 0);
         SyncProvider provider = createEffectiveGlobalProvider(cfg);
+        if (provider instanceof GitHubSyncProvider) {
+            ((GitHubSyncProvider) provider).setCancelFlag(cancelRequested);
+        }
 
         emitProgress("Fetching remote manifest...", 0, 0);
-        SyncManifest remoteManifest = provider.fetchRemoteManifest();
+        SyncManifest remoteManifest;
+        String storeCacheKey = (provider instanceof GitHubSyncProvider)
+                ? ((GitHubSyncProvider) provider).getStoreCacheKey() : "";
+        if (provider instanceof GitHubSyncProvider
+                && !storeCacheKey.isEmpty()
+                && storeCacheKey.equals(state.lastRemoteStoreKey)
+                && state.lastRemoteHeadSha != null && !state.lastRemoteHeadSha.isEmpty()
+                && state.lastRemoteManifest != null) {
+            remoteManifest = ((GitHubSyncProvider) provider).fetchRemoteManifest(
+                    state.lastRemoteHeadSha, state.lastRemoteManifest);
+        } else {
+            remoteManifest = provider.fetchRemoteManifest();
+        }
 
         boolean registryChanged = false;
 
@@ -1835,6 +2076,14 @@ public final class SyncManager {
             for (String pk : protectedKeys) {
                 SyncManifest.Entry prev = prevBaseEntries.get(pk);
                 if (prev != null && !prev.deleted) state.baseEntries.put(pk, prev.copy());
+            }
+            if (provider instanceof GitHubSyncProvider) {
+                GitHubSyncProvider gp = (GitHubSyncProvider) provider;
+                if (gp.getLastHeadSha() != null && !gp.getLastHeadSha().isEmpty() && gp.getLastRemoteManifest() != null) {
+                    state.lastRemoteStoreKey = gp.getStoreCacheKey();
+                    state.lastRemoteHeadSha = gp.getLastHeadSha();
+                    state.lastRemoteManifest = gp.getLastRemoteManifest();
+                }
             }
             int repairedDefs = SqliteSyncHelper.ensureProjectDefsForSummaries(
                     runtimePaths.getAppDataDir(), runtimePaths.getProjectsDir(),
@@ -2207,6 +2456,14 @@ public final class SyncManager {
                 state.baseEntries.put(pk, prev.copy());
             }
         }
+        if (provider instanceof GitHubSyncProvider) {
+            GitHubSyncProvider gp = (GitHubSyncProvider) provider;
+            if (gp.getLastHeadSha() != null && !gp.getLastHeadSha().isEmpty() && gp.getLastRemoteManifest() != null) {
+                state.lastRemoteStoreKey = gp.getStoreCacheKey();
+                state.lastRemoteHeadSha = gp.getLastHeadSha();
+                state.lastRemoteManifest = gp.getLastRemoteManifest();
+            }
+        }
         int repairedDefs = SqliteSyncHelper.ensureProjectDefsForSummaries(
                 runtimePaths.getAppDataDir(), runtimePaths.getProjectsDir(),
                 cfg.effectiveProjectsSaveDir(runtimePaths.getProjectsDir()),
@@ -2477,6 +2734,26 @@ public final class SyncManager {
             if (cm == null) return true;
             NetworkInfo ni = cm.getActiveNetworkInfo();
             return ni != null && ni.isConnected();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private boolean isOnWifi() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                    if (caps != null) {
+                        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                                || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+                    }
+                }
+            }
+            return !cm.isActiveNetworkMetered();
         } catch (Throwable ignored) {
             return true;
         }

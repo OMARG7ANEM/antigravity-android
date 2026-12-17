@@ -124,6 +124,18 @@ var SyncApi = {
     if (!hasSyncBridge() || typeof getNativeBridge().syncDiscoverLan !== 'function') return false;
     return !!getNativeBridge().syncDiscoverLan(getBridgeToken());
   },
+  applyLanPairCode: function (pairCode) {
+    if (!hasSyncBridge() || typeof getNativeBridge().syncApplyLanPairCode !== 'function') {
+      return { ok: false, error: 'LAN pair code bridge unavailable' };
+    }
+    return safeParseJson(getNativeBridge().syncApplyLanPairCode(getBridgeToken(), String(pairCode || '')), { ok: false });
+  },
+  cancel: function () {
+    if (!hasSyncBridge() || typeof getNativeBridge().syncCancel !== 'function') {
+      return { ok: false, error: 'Cancel bridge unavailable' };
+    }
+    return safeParseJson(getNativeBridge().syncCancel(getBridgeToken()), { ok: false });
+  },
   resolveConflict: function (decision) {
     if (!hasSyncBridge() || typeof getNativeBridge().syncResolveConflict !== 'function') {
       return { ok: false, error: 'Conflict resolution bridge unavailable' };

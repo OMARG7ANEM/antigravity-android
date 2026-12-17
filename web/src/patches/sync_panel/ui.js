@@ -198,6 +198,11 @@ function updateBadges() {
 function setBusy(busy) {
   state.busy = !!busy;
   updateFabState();
+  if (els.modal) els.modal.classList.toggle('is-syncing', state.busy);
+  if (els.toastStopBtn) {
+    els.toastStopBtn.style.display = state.busy ? 'inline-flex' : 'none';
+    els.toastStopBtn.disabled = false;
+  }
   var roots = [els.modal, els.settingsBackdrop];
   for (var r = 0; r < roots.length; r++) {
     if (!roots[r]) continue;
@@ -259,10 +264,25 @@ function readInlineMappingEdits() {
     var repoEl = els.mapList.querySelector('[data-map-repo="' + i + '"]');
     var brEl = els.mapList.querySelector('[data-map-branch="' + i + '"]');
     var dirEl = els.mapList.querySelector('[data-map-dir="' + i + '"]');
+    var maxEl = els.mapList.querySelector('[data-map-max="' + i + '"]');
+    var ignEl = els.mapList.querySelector('[data-map-ign="' + i + '"]');
     if (enEl) state.mappings[i].enabled = !!enEl.checked;
     if (repoEl) state.mappings[i].githubRepo = repoEl.value.trim();
     if (brEl) state.mappings[i].githubBranch = brEl.value.trim() || 'main';
     if (dirEl) state.mappings[i].syncDirection = dirEl.value || 'bidirectional';
+    if (maxEl) {
+      var parsedMax = parseInt(maxEl.value, 10);
+      state.mappings[i].maxFileSizeMb = (parsedMax > 0) ? parsedMax : 0;
+    }
+    if (ignEl) {
+      var parts = ignEl.value.split(/[\r\n,]+/);
+      var cleaned = [];
+      for (var k = 0; k < parts.length; k++) {
+        var t = parts[k].trim();
+        if (t) cleaned.push(t);
+      }
+      state.mappings[i].customIgnores = cleaned;
+    }
   }
 }
 
@@ -292,7 +312,7 @@ function renderMappings() {
     return;
   }
 
-  els.mapList.innerHTML = filtered.map(function (entry) {
+  els.mapList.innerHTML = filtered.map(function (entry, visIdx) {
     var m = entry.m;
     var idx = entry.idx;
     var ps = entry.ps;
@@ -323,7 +343,7 @@ function renderMappings() {
         + '</select></div>'
       : '';
 
-    return '<div class="ags-proj-card' + (isOpen ? ' open' : '') + (hasErr ? ' has-err' : '') + '" data-map-idx="' + idx + '">'
+    return '<div class="ags-proj-card' + (isOpen ? ' open' : '') + (hasErr ? ' has-err' : '') + '" style="--i:' + Math.min(visIdx, 10) + '" data-map-idx="' + idx + '">'
       + '  <div class="ags-proj-head" data-toggle-proj="' + esc(m.name) + '">'
       + '    <input type="checkbox" class="ags-proj-check" data-map-enabled="' + idx + '"' + (m.enabled !== false ? ' checked' : '') + '>'
       + '    <div class="ags-proj-meta">'
@@ -349,6 +369,10 @@ function renderMappings() {
       + '      <div class="ags-field"><label>Branch</label><input class="ags-input" data-map-branch="' + idx + '" value="' + esc(m.githubBranch || 'main') + '" placeholder="main" autocomplete="off"></div>'
       + '    </div>'
       + dirSelect
+      + '    <div class="ags-row">'
+      + '      <div class="ags-field"><label>Max Size (MB, 0=global)</label><input class="ags-input" type="number" min="0" max="200" data-map-max="' + idx + '" value="' + Number(m.maxFileSizeMb || 0) + '"></div>'
+      + '      <div class="ags-field"><label>Custom Ignores (csv)</label><input class="ags-input" data-map-ign="' + idx + '" value="' + esc(Array.isArray(m.customIgnores) ? m.customIgnores.join(', ') : '') + '" placeholder="e.g. *.jar, env/bootstrap/*"></div>'
+      + '    </div>'
       + '    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">'
       + '      <div style="display:flex;gap:6px">'
       + testBtn
@@ -419,6 +443,8 @@ function populateForm(cfg, status) {
       githubBranch: m.githubBranch || 'main',
       githubBasePath: m.githubBasePath || '',
       syncDirection: m.syncDirection || 'bidirectional',
+      maxFileSizeMb: Number(m.maxFileSizeMb || 0),
+      customIgnores: Array.isArray(m.customIgnores) ? m.customIgnores.slice() : [],
       hasGithubToken: !!m.hasGithubToken
     };
   }) : [];
@@ -499,9 +525,11 @@ function populateForm(cfg, status) {
   els.autoInterval.value = String(cfg.autoSyncIntervalMinutes || 15);
   if (els.watchSync) els.watchSync.checked = !!cfg.watchSyncEnabled;
   if (els.watchDebounce) els.watchDebounce.value = String(cfg.watchDebounceSeconds || 15);
+  if (els.wifiOnlyProjects) els.wifiOnlyProjects.checked = !!cfg.wifiOnlyProjects;
   if (els.notifyPull) els.notifyPull.checked = cfg.notifyOnPull !== false;
   if (els.autoRefresh) els.autoRefresh.checked = cfg.autoRefreshChats !== false;
   if (els.lanEnabled) els.lanEnabled.checked = !!cfg.lanSyncEnabled;
+  if (els.lanSyncProjects) els.lanSyncProjects.checked = cfg.lanSyncProjects !== false;
   if (els.lanUrl) els.lanUrl.value = cfg.lanPeerUrl || '';
   if (els.lanSecret) {
     els.lanSecret.value = '';
@@ -540,9 +568,11 @@ function collectConfigFromForm() {
     autoSyncIntervalMinutes: parseInt(els.autoInterval.value, 10) || 15,
     watchSyncEnabled: els.watchSync ? els.watchSync.checked : false,
     watchDebounceSeconds: els.watchDebounce ? (parseInt(els.watchDebounce.value, 10) || 15) : 15,
+    wifiOnlyProjects: els.wifiOnlyProjects ? els.wifiOnlyProjects.checked : false,
     notifyOnPull: els.notifyPull ? els.notifyPull.checked : true,
     autoRefreshChats: els.autoRefresh ? els.autoRefresh.checked : true,
     lanSyncEnabled: els.lanEnabled ? els.lanEnabled.checked : false,
+    lanSyncProjects: els.lanSyncProjects ? els.lanSyncProjects.checked : true,
     lanPeerUrl: els.lanUrl ? els.lanUrl.value.trim() : '',
     lanFallbackToCloud: els.lanFallback ? els.lanFallback.checked : true,
     githubRepo: els.ghRepo.value.trim(),
@@ -1388,16 +1418,23 @@ function ensureSyncDom() {
     '        <label class="ags-switch-row"><div class="ags-switch-copy"><span class="ags-switch-label">Instant Watch Sync</span><span class="ags-switch-desc">Auto-sync delta on idle</span></div><input class="ags-switch" type="checkbox" id="ags-watch-sync"></label>',
     '        <div class="ags-field"><label>Idle Delay</label><select class="ags-select" id="ags-watch-debounce"><option value="10">10 sec</option><option value="15">15 sec</option><option value="30">30 sec</option><option value="60">60 sec</option></select></div>',
     '      </div>',
+    '      <label class="ags-switch-row"><div class="ags-switch-copy"><span class="ags-switch-label">Wi-Fi Only for Project Files</span><span class="ags-switch-desc">Sync tiny chat deltas on cellular; wait for Wi-Fi for project repos</span></div><input class="ags-switch" type="checkbox" id="ags-wifi-only-proj"></label>',
     '      <label class="ags-switch-row"><div class="ags-switch-copy"><span class="ags-switch-label">Notify on Background Pull</span><span class="ags-switch-desc">Android notification when new messages arrive</span></div><input class="ags-switch" type="checkbox" id="ags-notify-pull" checked></label>',
     '      <label class="ags-switch-row"><div class="ags-switch-copy"><span class="ags-switch-label">Auto-Refresh UI on Pull</span><span class="ags-switch-desc">Soft-refreshes chat list automatically (~1s)</span></div><input class="ags-switch" type="checkbox" id="ags-auto-refresh" checked></label>',
     '      <div class="ags-row" style="align-items:center;margin-top:4px">',
-    '        <label class="ags-switch-row"><div class="ags-switch-copy"><span class="ags-switch-label">Auto-Sync All</span><span class="ags-switch-desc">Background interval</span></div><input class="ags-switch" type="checkbox" id="ags-auto-sync"></label>',
+    '        <label class="ags-switch-row"><div class="ags-switch-copy"><span class="ags-switch-label">Auto-Sync All (JobScheduler)</span><span class="ags-switch-desc">Battery-safe Doze-aware background sync</span></div><input class="ags-switch" type="checkbox" id="ags-auto-sync"></label>',
     '        <div class="ags-field"><label>Interval</label><select class="ags-select" id="ags-auto-int"><option value="5">Every 5 min</option><option value="15">Every 15 min</option><option value="30">Every 30 min</option><option value="60">Every 60 min</option></select></div>',
     '      </div>',
     '    </div>',
     '    <div style="display:flex;flex-direction:column;gap:8px">',
     '      <div class="ags-section">Direct Home Wi-Fi (LAN) Fast-Sync</div>',
     '      <label class="ags-switch-row"><div class="ags-switch-copy"><span class="ags-switch-label">Prefer Local Wi-Fi Fast-Sync</span><span class="ags-switch-desc">Syncs directly with laptop in ms on home Wi-Fi</span></div><input class="ags-switch" type="checkbox" id="ags-lan-enabled"></label>',
+    '      <label class="ags-switch-row"><div class="ags-switch-copy"><span class="ags-switch-label">Sync Project Files Over LAN (30–80 MB/s)</span><span class="ags-switch-desc">Transfers code &amp; large files directly PC ↔ Android — zero GitHub timeouts</span></div><input class="ags-switch" type="checkbox" id="ags-lan-sync-proj" checked></label>',
+    '      <div class="ags-pair-card">',
+    '        <div class="ags-field"><label>⚡ 1-Tap Pair With PC (paste agysync://pair?... code)</label>',
+    '          <div class="ags-input-row"><input class="ags-input" id="ags-lan-pair-code" placeholder="agysync://pair?u=...&amp;s=..." autocomplete="off"><button type="button" class="ags-btn ags-btn-sm ags-btn-primary" id="ags-lan-pair-apply">Pair</button></div>',
+    '        </div>',
+    '      </div>',
     '      <div class="ags-field"><label>Laptop LAN URL</label>',
     '        <div class="ags-input-row"><input class="ags-input" id="ags-lan-url" placeholder="http://192.168.1.42:45171" autocomplete="off"><button type="button" class="ags-btn ags-btn-sm ags-btn-tonal" id="ags-lan-discover">Discover</button></div>',
     '      </div>',
@@ -1486,6 +1523,7 @@ function ensureSyncDom() {
     '<div class="ags-toast-row">',
     '  <div class="ags-toast-msg" id="ags-toast-msg"></div>',
     '  <div style="display:flex;gap:5px;flex-shrink:0">',
+    '    <button type="button" class="ags-btn ags-btn-sm ags-btn-danger" id="ags-toast-stop" style="display:none">■ Stop</button>',
     '    <button type="button" class="ags-btn ags-btn-sm ags-btn-ok" id="ags-toast-soft-refresh" style="display:none">↻ Refresh</button>',
     '    <button type="button" class="ags-btn ags-btn-sm" id="ags-toast-reload" style="display:none">↻ Core</button>',
     '    <button type="button" class="ags-btn ags-btn-sm" id="ags-toast-log-btn">Logs ▴</button>',
@@ -1573,6 +1611,7 @@ function ensureSyncDom() {
   els.toastLog = toast.querySelector('#ags-toast-log');
   els.toastSoftRefreshBtn = toast.querySelector('#ags-toast-soft-refresh');
   els.toastReloadBtn = toast.querySelector('#ags-toast-reload');
+  els.toastStopBtn = toast.querySelector('#ags-toast-stop');
 
   els.ghRepo = settingsBackdrop.querySelector('#ags-gh-repo');
   els.ghBranch = settingsBackdrop.querySelector('#ags-gh-branch');
@@ -1600,11 +1639,14 @@ function ensureSyncDom() {
   els.skipLegacyPb = settingsBackdrop.querySelector('#ags-skip-legacy-pb');
   els.watchSync = settingsBackdrop.querySelector('#ags-watch-sync');
   els.watchDebounce = settingsBackdrop.querySelector('#ags-watch-debounce');
+  els.wifiOnlyProjects = settingsBackdrop.querySelector('#ags-wifi-only-proj');
   els.notifyPull = settingsBackdrop.querySelector('#ags-notify-pull');
   els.autoRefresh = settingsBackdrop.querySelector('#ags-auto-refresh');
   els.autoSync = settingsBackdrop.querySelector('#ags-auto-sync');
   els.autoInterval = settingsBackdrop.querySelector('#ags-auto-int');
   els.lanEnabled = settingsBackdrop.querySelector('#ags-lan-enabled');
+  els.lanSyncProjects = settingsBackdrop.querySelector('#ags-lan-sync-proj');
+  els.lanPairCode = settingsBackdrop.querySelector('#ags-lan-pair-code');
   els.lanUrl = settingsBackdrop.querySelector('#ags-lan-url');
   els.lanSecret = settingsBackdrop.querySelector('#ags-lan-secret');
   els.lanFallback = settingsBackdrop.querySelector('#ags-lan-fallback');
@@ -1796,6 +1838,22 @@ function ensureSyncDom() {
       refreshHealthAndBackups();
     }
   });
+  settingsBackdrop.querySelector('#ags-lan-pair-apply').addEventListener('click', function () {
+    var code = els.lanPairCode ? els.lanPairCode.value.trim() : '';
+    if (!code) {
+      setBanner('err', 'Paste the agysync://pair?... code from PC Sync Settings first.');
+      return;
+    }
+    var r = SyncApi.applyLanPairCode(code);
+    if (r && r.ok) {
+      if (els.lanPairCode) els.lanPairCode.value = '';
+      if (r.config) populateForm(r.config, SyncApi.getStatus());
+      setBusy(true);
+      setBanner('info', esc(r.message || 'Paired with PC') + ' — testing Wi-Fi LAN...');
+    } else {
+      setBanner('err', esc((r && r.error) || 'Invalid pairing code'));
+    }
+  });
   settingsBackdrop.querySelector('#ags-lan-discover').addEventListener('click', function () {
     setBusy(true);
     setBanner('info', 'Scanning home Wi-Fi for Antigravity PC LAN Sync server...');
@@ -1809,6 +1867,13 @@ function ensureSyncDom() {
   });
 
   // Toast controls
+  if (els.toastStopBtn) {
+    els.toastStopBtn.addEventListener('click', function () {
+      els.toastStopBtn.disabled = true;
+      var r = SyncApi.cancel();
+      setBanner('info', esc((r && r.message) || 'Cancelling active sync...'));
+    });
+  }
   toast.querySelector('#ags-toast-close').addEventListener('click', function () { setBanner('', ''); });
   toast.querySelector('#ags-toast-log-btn').addEventListener('click', function () {
     var open = els.toastLog.classList.toggle('open');

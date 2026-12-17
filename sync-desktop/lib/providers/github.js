@@ -229,11 +229,18 @@ class GitHubProvider {
     }
     this.remoteTreeShas = new Map();
     this.lastRemoteManifest = { schemaVersion: 1, updatedAt: 0, entries: {} };
+    this.lastHeadSha = '';
+    this.treeLoaded = false;
+    this.usedFastPath = false;
     this.abortSignal = null;
     this.authVerified = false;
   }
 
   get id() { return 'github'; }
+
+  getStoreCacheKey() {
+    return `github:${this.owner}/${this.repo}@${this.branch}/${this.basePath}`;
+  }
 
   setAbortSignal(signal) {
     this.abortSignal = signal || null;
@@ -422,21 +429,41 @@ class GitHubProvider {
     return r.data.sha;
   }
 
-  async fetchRemoteManifest() {
-    this.remoteTreeShas.clear();
-    const headSha = await this._getBranchHeadSha();
-    if (!headSha) {
-      this.lastRemoteManifest = { schemaVersion: 1, updatedAt: 0, entries: {} };
-      return this.lastRemoteManifest;
-    }
-    const treeSha = await this._getCommitTreeSha(headSha);
+  async _ensureTreeLoaded() {
+    if (this.treeLoaded || !this.lastHeadSha) return;
+    const treeSha = await this._getCommitTreeSha(this.lastHeadSha);
     const treeResp = await this._api('GET', `/git/trees/${treeSha}?recursive=1`);
     if (!treeResp.ok) throw new Error(`GitHub tree fetch failed (${treeResp.status})`);
+    this.remoteTreeShas.clear();
     for (const item of (treeResp.data && treeResp.data.tree) || []) {
       if (item.type === 'blob' && item.path && item.sha) {
         this.remoteTreeShas.set(item.path, item.sha);
       }
     }
+    this.treeLoaded = true;
+  }
+
+  async fetchRemoteManifest(cachedHeadSha = '', cachedManifest = null) {
+    this.remoteTreeShas.clear();
+    this.treeLoaded = false;
+    this.usedFastPath = false;
+    const headSha = await this._getBranchHeadSha();
+    this.lastHeadSha = headSha || '';
+    if (!headSha) {
+      this.lastRemoteManifest = { schemaVersion: 1, updatedAt: 0, entries: {} };
+      return this.lastRemoteManifest;
+    }
+    if (cachedHeadSha && headSha === cachedHeadSha && cachedManifest && cachedManifest.entries) {
+      this.lastRemoteManifest = {
+        schemaVersion: 1,
+        updatedAt: 0,
+        ...cachedManifest,
+        entries: cachedManifest.entries || {}
+      };
+      this.usedFastPath = true;
+      return this.lastRemoteManifest;
+    }
+    await this._ensureTreeLoaded();
     const manifestSha = this.remoteTreeShas.get(this._repoPath(MANIFEST_FILENAME));
     if (!manifestSha) {
       this.lastRemoteManifest = { schemaVersion: 1, updatedAt: 0, entries: {} };
@@ -454,6 +481,9 @@ class GitHubProvider {
   }
 
   async _downloadSingleRepoPath(repoPath, keyLabel, reportBytes) {
+    if (!this.treeLoaded && this.lastHeadSha) {
+      await this._ensureTreeLoaded();
+    }
     const blobSha = this.remoteTreeShas.get(repoPath);
     if (blobSha) {
       return this._downloadBlob(blobSha, reportBytes);
@@ -521,6 +551,9 @@ class GitHubProvider {
    * timeout, streams live byte progress per file/part, and commits in resumable batches.
    */
   async applyBatch(newManifest, uploads, deletes, commitMessage, onProgress, onLog = null) {
+    if (!this.treeLoaded && this.lastHeadSha) {
+      await this._ensureTreeLoaded();
+    }
     let headSha = await this._getBranchHeadSha();
     if (!headSha) headSha = await this._bootstrapBranch();
     let baseTreeSha = await this._getCommitTreeSha(headSha);
@@ -745,10 +778,12 @@ class GitHubProvider {
 
       headSha = commitResp.data.sha;
       baseTreeSha = treeResp.data.sha;
+      this.lastHeadSha = headSha;
       if (onLog && uploadBatches.length > 1) {
         onLog(`✓ Saved batch ${bIdx + 1}/${uploadBatches.length} to GitHub (${uploadedSoFar}/${totalFiles} files)`);
       }
     }
+    this.lastHeadSha = headSha;
     this.lastRemoteManifest = newManifest;
   }
 

@@ -125,28 +125,56 @@ function globMatch(pattern, text) {
   return pi === pattern.length;
 }
 
+function matchesIgnorePattern(pat, normalized, segments, fileName) {
+  if (!pat) return false;
+  if (pat.startsWith('**/')) {
+    const sub = pat.slice(3);
+    if (sub && matchesIgnorePattern(sub, normalized, segments, fileName)) return true;
+  }
+  if (pat.includes('/')) {
+    if (globMatch(pat, normalized)) return true;
+    // Also match directory prefix rules (e.g. "env/dist" ignores "env/dist/a/b")
+    let prefix = '';
+    for (let i = 0; i < segments.length - 1; i++) {
+      prefix = prefix ? `${prefix}/${segments[i]}` : segments[i];
+      if (globMatch(pat, prefix)) return true;
+    }
+    return false;
+  }
+  if (globMatch(pat, fileName)) return true;
+  for (const seg of segments) {
+    if (globMatch(pat, seg)) return true;
+  }
+  return false;
+}
+
 function isIgnoredFile(relPath, patterns) {
   if (!relPath) return true;
-  const normalized = String(relPath).replace(/\\/g, '/');
+  const normalized = String(relPath).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!normalized) return true;
   const segments = normalized.split('/');
   const fileName = segments[segments.length - 1];
-  if (segments[0] === '.sync-trash' || fileName === '.agysync-tmp') return true;
+  // Hard-protected metadata: never un-ignored by any negation pattern
+  if (segments[0] === '.sync-trash' || fileName === '.agysync-tmp' || segments.includes('.git')) return true;
   if (!Array.isArray(patterns)) return false;
+  let ignored = false;
   for (const raw of patterns) {
     if (!raw) continue;
     let pat = String(raw).trim().replace(/\\/g, '/');
     if (!pat || pat.startsWith('#')) continue;
+    let isNeg = false;
+    if (pat.startsWith('!')) {
+      isNeg = true;
+      pat = pat.slice(1).trim();
+    }
+    if (pat.startsWith('/')) pat = pat.slice(1);
     if (pat.endsWith('/')) pat = pat.slice(0, -1);
-    if (pat.includes('/')) {
-      if (globMatch(pat, normalized)) return true;
-    } else {
-      if (globMatch(pat, fileName)) return true;
-      for (const seg of segments) {
-        if (globMatch(pat, seg)) return true;
-      }
+    if (!pat) continue;
+    if (matchesIgnorePattern(pat, normalized, segments, fileName)) {
+      ignored = !isNeg;
     }
   }
-  return false;
+  return ignored;
 }
 
 function sanitizeProjectName(raw) {
@@ -176,21 +204,58 @@ function inferProject(key) {
   return slash > 0 ? rest.slice(0, slash) : '';
 }
 
-function mergeGitIgnorePatterns(projectRoot, basePatterns) {
+function parseGitIgnoreText(text, basePatterns, subdirPrefix = '') {
   const merged = Array.isArray(basePatterns) ? [...basePatterns] : [];
-  if (!projectRoot) return merged;
-  const gi = path.join(projectRoot, '.gitignore');
-  if (!fs.existsSync(gi)) return merged;
-  try {
-    const lines = fs.readFileSync(gi, 'utf8').split(/\r?\n/);
-    for (const line of lines) {
-      let t = line.trim();
-      if (!t || t.startsWith('#') || t.startsWith('!')) continue;
-      if (t.startsWith('/')) t = t.slice(1);
-      if (t.endsWith('/')) t = t.slice(0, -1);
-      if (t) merged.push(t);
+  if (!text) return merged;
+  const cleanPrefix = String(subdirPrefix || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  for (const line of String(text).split(/\r?\n/)) {
+    let t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    let isNeg = false;
+    if (t.startsWith('!')) {
+      isNeg = true;
+      t = t.slice(1).trim();
     }
-  } catch {}
+    if (t.startsWith('/')) t = t.slice(1);
+    if (t.endsWith('/')) t = t.slice(0, -1);
+    if (!t) continue;
+    if (cleanPrefix) {
+      t = `${cleanPrefix}/${t}`;
+    }
+    merged.push(isNeg ? `!${t}` : t);
+  }
+  return merged;
+}
+
+function mergeGitIgnorePatterns(projectRoot, basePatterns, extraProjectPatterns = null) {
+  let merged = Array.isArray(basePatterns) ? [...basePatterns] : [];
+  if (projectRoot && fs.existsSync(projectRoot)) {
+    const walkGitIgnores = (dir, relDir, depth) => {
+      if (depth > 5) return;
+      const gi = path.join(dir, '.gitignore');
+      if (fs.existsSync(gi)) {
+        try {
+          merged = parseGitIgnoreText(fs.readFileSync(gi, 'utf8'), merged, relDir);
+        } catch {}
+      }
+      let entries;
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      for (const d of entries) {
+        if (!d.isDirectory()) continue;
+        if (d.name === '.git' || d.name === 'node_modules' || d.name === 'build' || d.name === 'dist' || d.name === '.gradle' || d.name === '.sync-trash') continue;
+        const subRel = relDir ? `${relDir}/${d.name}` : d.name;
+        if (isIgnoredFile(subRel, merged)) continue;
+        walkGitIgnores(path.join(dir, d.name), subRel, depth + 1);
+      }
+    };
+    walkGitIgnores(projectRoot, '', 0);
+  }
+  if (Array.isArray(extraProjectPatterns) && extraProjectPatterns.length) {
+    for (const raw of extraProjectPatterns) {
+      const p = String(raw || '').trim();
+      if (p) merged.push(p);
+    }
+  }
   return merged;
 }
 
@@ -270,7 +335,7 @@ function makeChatDeltaKey(convKey, seq, fromStep, toStep, toHash) {
 }
 
 function isLikelyTextBytes(buf) {
-  if (!buf || !buf.length || buf.length > 5 * 1024 * 1024) return false;
+  if (!buf || !buf.length || buf.length > 15 * 1024 * 1024) return false;
   const limit = Math.min(buf.length, 8192);
   for (let i = 0; i < limit; i++) {
     if (buf[i] === 0) return false;
@@ -383,6 +448,7 @@ module.exports = {
   globMatch,
   inferCategory,
   inferProject,
+  parseGitIgnoreText,
   mergeGitIgnorePatterns,
   isConversationDbKey,
   isConversationPbKey,

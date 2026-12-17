@@ -18,43 +18,15 @@ Write-Host "[*] Using Node runtime: $nodeExe"
 if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
 New-Item -ItemType Directory -Force -Path $distDir, "$stageDir\payload\app", "$stageDir\payload\runtime" | Out-Null
 
-# 1. Generate valid Windows .ico from docs/assets/logo.png
-$logoPng = Join-Path $repoRoot "docs\assets\logo.png"
+# 1. Generate crisp multi-resolution Windows .ico (16..256 px) + UI icon.png / favicon.ico
+$genIconScript = Join-Path $installerDir "generate-icon.ps1"
 $icoOut = Join-Path $stageDir "payload\antigravity.ico"
-Add-Type -AssemblyName System.Drawing
-if (Test-Path $logoPng) {
-    $srcBmp = [System.Drawing.Bitmap]::FromFile($logoPng)
-    $resized = New-Object System.Drawing.Bitmap(64, 64)
-    $g = [System.Drawing.Graphics]::FromImage($resized)
-    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-    $g.DrawImage($srcBmp, 0, 0, 64, 64)
-    $g.Dispose()
-    $srcBmp.Dispose()
-
-    $msPng = New-Object System.IO.MemoryStream
-    $resized.Save($msPng, [System.Drawing.Imaging.ImageFormat]::Png)
-    $pngBytes = $msPng.ToArray()
-    $msPng.Dispose()
-    $resized.Dispose()
-
-    # Write standard PNG-in-ICO header (Vista+/Win10/Win11 native)
-    $fs = [System.IO.File]::Create($icoOut)
-    $bw = New-Object System.IO.BinaryWriter($fs)
-    $bw.Write([UInt16]0)      # reserved
-    $bw.Write([UInt16]1)      # type = icon
-    $bw.Write([UInt16]1)      # count = 1
-    $bw.Write([Byte]64)       # width
-    $bw.Write([Byte]64)       # height
-    $bw.Write([Byte]0)        # colors
-    $bw.Write([Byte]0)        # reserved
-    $bw.Write([UInt16]1)      # planes
-    $bw.Write([UInt16]32)     # bpp
-    $bw.Write([UInt32]$pngBytes.Length)
-    $bw.Write([UInt32]22)     # offset to PNG image data
-    $bw.Write($pngBytes)
-    $bw.Close()
-    $fs.Close()
-    Write-Host "[OK] Generated antigravity.ico"
+if (Test-Path $genIconScript) {
+    # Ensure sync-desktop/ui/favicon.ico & icon.png are freshly up to date first
+    & $genIconScript
+    if (-not (Test-Path (Join-Path $syncDesktopDir "ui\favicon.ico"))) { throw "Failed generating UI icons" }
+    Copy-Item (Join-Path $syncDesktopDir "ui\favicon.ico") $icoOut -Force
+    Write-Host "[OK] Staged multi-resolution antigravity.ico"
 }
 
 $iconFlag = if (Test-Path $icoOut) { "/win32icon:`"$icoOut`"" } else { "" }

@@ -348,6 +348,18 @@ public final class AndroidBridge {
         return true;
     }
 
+    @JavascriptInterface
+    public String syncApplyLanPairCode(String token, String pairCode) {
+        if (!matchesNativeBridgeToken(token)) return "{\"ok\":false,\"error\":\"unauthorized\"}";
+        return SyncManager.getInstance(appContext).applyLanPairCode(pairCode).toString();
+    }
+
+    @JavascriptInterface
+    public String syncCancel(String token) {
+        if (!matchesNativeBridgeToken(token)) return "{\"ok\":false,\"error\":\"unauthorized\"}";
+        return SyncManager.getInstance(appContext).cancelSync().toString();
+    }
+
     private boolean matchesNativeBridgeToken(String candidate) {
         if (candidate == null) {
             return false;

@@ -315,6 +315,46 @@ public final class SyncManifest {
         return m;
     }
 
+    /** Cached file stat -> git blob SHA-1 entry for 10x-50x faster unchanged project scans. */
+    public static final class StatCacheEntry {
+        public long size = 0L;
+        public long mtimeMs = 0L;
+        public String rawSha = "";
+        public String lfSha = "";
+
+        public StatCacheEntry() {
+        }
+
+        public StatCacheEntry(long size, long mtimeMs, String rawSha, String lfSha) {
+            this.size = size;
+            this.mtimeMs = mtimeMs;
+            this.rawSha = rawSha != null ? rawSha : "";
+            this.lfSha = (lfSha != null && !lfSha.isEmpty()) ? lfSha : this.rawSha;
+        }
+
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("size", size);
+                o.put("mtimeMs", mtimeMs);
+                o.put("rawSha", rawSha);
+                if (lfSha != null && !lfSha.isEmpty() && !lfSha.equals(rawSha)) {
+                    o.put("lfSha", lfSha);
+                }
+            } catch (Exception ignored) {
+            }
+            return o;
+        }
+
+        public static StatCacheEntry fromJson(JSONObject o) {
+            if (o == null) return null;
+            String raw = o.optString("rawSha", "");
+            if (raw.isEmpty()) return null;
+            String lf = o.optString("lfSha", raw);
+            return new StatCacheEntry(o.optLong("size", -1L), o.optLong("mtimeMs", -1L), raw, lf);
+        }
+    }
+
     /** Per-project sync state for dedicated GitHub repository sync. */
     public static final class ProjectState {
         public long lastSyncAt = 0L;
@@ -325,6 +365,7 @@ public final class SyncManifest {
         public String lastSummary = "";
         public String lastError = "";
         public final Map<String, Entry> baseEntries = new TreeMap<>();
+        public final Map<String, StatCacheEntry> statCache = new TreeMap<>();
 
         public JSONObject toJson() {
             JSONObject o = new JSONObject();
@@ -341,6 +382,13 @@ public final class SyncManifest {
                     entriesObj.put(e.getKey(), e.getValue().toJson());
                 }
                 o.put("baseEntries", entriesObj);
+                if (!statCache.isEmpty()) {
+                    JSONObject scObj = new JSONObject();
+                    for (Map.Entry<String, StatCacheEntry> se : statCache.entrySet()) {
+                        if (se.getValue() != null) scObj.put(se.getKey(), se.getValue().toJson());
+                    }
+                    o.put("statCache", scObj);
+                }
             } catch (Exception ignored) {
             }
             return o;
@@ -381,6 +429,15 @@ public final class SyncManifest {
                     if (e != null) ps.baseEntries.put(k, e);
                 }
             }
+            JSONObject scObj = o.optJSONObject("statCache");
+            if (scObj != null) {
+                Iterator<String> keys = scObj.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    StatCacheEntry se = StatCacheEntry.fromJson(scObj.optJSONObject(k));
+                    if (se != null) ps.statCache.put(k, se);
+                }
+            }
             return ps;
         }
     }
@@ -391,6 +448,9 @@ public final class SyncManifest {
         public String lastProvider = "";
         public String lastSummary = "";
         public String lastError = "";
+        public String lastRemoteHeadSha = "";
+        public String lastRemoteStoreKey = "";
+        public SyncManifest lastRemoteManifest = null;
         public final Map<String, Entry> baseEntries = new TreeMap<>();
         public final Map<String, ProjectState> projectStates = new TreeMap<>();
 
@@ -416,6 +476,12 @@ public final class SyncManifest {
                 st.lastProvider = root.optString("lastProvider", "");
                 st.lastSummary = root.optString("lastSummary", "");
                 st.lastError = root.optString("lastError", "");
+                st.lastRemoteHeadSha = root.optString("lastRemoteHeadSha", "");
+                st.lastRemoteStoreKey = root.optString("lastRemoteStoreKey", "");
+                JSONObject cachedManifestObj = root.optJSONObject("lastRemoteManifest");
+                if (cachedManifestObj != null) {
+                    st.lastRemoteManifest = SyncManifest.fromJsonString(cachedManifestObj.toString());
+                }
                 JSONObject entriesObj = root.optJSONObject("baseEntries");
                 if (entriesObj != null) {
                     Iterator<String> keys = entriesObj.keys();
@@ -446,6 +512,15 @@ public final class SyncManifest {
                 root.put("lastProvider", lastProvider);
                 root.put("lastSummary", lastSummary);
                 root.put("lastError", lastError);
+                if (lastRemoteHeadSha != null && !lastRemoteHeadSha.isEmpty()) {
+                    root.put("lastRemoteHeadSha", lastRemoteHeadSha);
+                }
+                if (lastRemoteStoreKey != null && !lastRemoteStoreKey.isEmpty()) {
+                    root.put("lastRemoteStoreKey", lastRemoteStoreKey);
+                }
+                if (lastRemoteManifest != null) {
+                    root.put("lastRemoteManifest", lastRemoteManifest.toJson());
+                }
                 JSONObject entriesObj = new JSONObject();
                 for (Map.Entry<String, Entry> e : baseEntries.entrySet()) {
                     entriesObj.put(e.getKey(), e.getValue().toJson());

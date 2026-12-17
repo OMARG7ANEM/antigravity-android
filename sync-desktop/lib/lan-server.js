@@ -8,15 +8,19 @@ const os = require('node:os');
 const zlib = require('node:zlib');
 const {
   CHATS_PREFIX,
+  FILES_PREFIX,
   SUMMARIES_KEY,
   PROJECT_REGISTRY_KEY,
   isValidSyncKey,
   isConversationDbKey,
   isChatDeltaKey,
   convKeyFromDeltaKey,
-  conversationIdFromKey
+  conversationIdFromKey,
+  mergeGitIgnorePatterns
 } = require('./path-rules');
+const { effectiveMaxFileSizeMb } = require('./config');
 const { LocalScanner, sha256Buffer, exportProjectRegistryJson } = require('./scanner');
+const { gitBlobSha1, scanProjectWithGitSha1 } = require('./providers/github-project');
 const {
   readStandaloneDbBytes,
   exportSummariesJson,
@@ -225,6 +229,40 @@ class LanSyncServer {
     }
   }
 
+  /**
+   * Sends a tiny non-secret UDP notification on local Wi-Fi when PC finishes a chat or
+   * project update so Android can pull changes over LAN within ~2 seconds (zero polling).
+   */
+  broadcastChange(scope = 'chats', projectName = '') {
+    const cfg = this.engine.getConfig();
+    if (!cfg.lanSyncEnabled || !this.listeningPort) return;
+    try {
+      const sock = this.udpSocket || dgram.createSocket({ type: 'udp4', reuseAddr: true });
+      const owned = !this.udpSocket;
+      const payload = Buffer.from(JSON.stringify({
+        ok: true,
+        service: 'antigravity-lan-notify',
+        deviceId: cfg.deviceId || '',
+        deviceName: cfg.deviceName || 'Laptop',
+        scope: String(scope || 'chats'),
+        project: String(projectName || ''),
+        port: this.listeningPort,
+        ts: Date.now()
+      }), 'utf8');
+      const sendNow = () => {
+        try { sock.setBroadcast(true); } catch {}
+        sock.send(payload, LAN_DISCOVERY_PORT, '255.255.255.255', () => {
+          if (owned) { try { sock.close(); } catch {} }
+        });
+      };
+      if (owned) {
+        sock.bind(0, sendNow);
+      } else {
+        sendNow();
+      }
+    } catch {}
+  }
+
   async _handleRequest(req, res) {
     const cfg = this.engine.getConfig();
     if (!cfg.lanSyncEnabled || !cfg.lanSyncSecret) {
@@ -241,12 +279,176 @@ class LanSyncServer {
     if (req.method === 'GET' && pathname === '/lan/ping') {
       return sendJson(res, 200, {
         ok: true,
-        version: 1,
+        version: 2,
+        supportsProjectSync: cfg.lanSyncProjects !== false,
         deviceId: cfg.deviceId,
         deviceName: cfg.deviceName,
         platform: cfg.platform || process.platform,
         timestamp: Date.now()
       });
+    }
+
+    if (req.method === 'GET' && pathname === '/lan/projects') {
+      const scanner = new LocalScanner(cfg, this.engine.configStore.syncHome, this.engine.configStore.tempDir);
+      const roots = scanner.resolveProjectRoots();
+      const list = (cfg.projectMappings || []).filter(m => m && m.enabled !== false).map(m => ({
+        name: m.name,
+        hasLocalDir: Boolean(roots.get(m.name) && fs.existsSync(roots.get(m.name))),
+        githubRepo: m.githubRepo || '',
+        githubBranch: m.githubBranch || 'main',
+        maxFileSizeMb: effectiveMaxFileSizeMb(cfg, m)
+      }));
+      return sendJson(res, 200, { ok: true, projects: list });
+    }
+
+    if (req.method === 'GET' && pathname === '/lan/project/manifest') {
+      const projName = String(u.searchParams.get('name') || '').trim();
+      const proj = (cfg.projectMappings || []).find(m => m && m.name === projName);
+      const scanner = new LocalScanner(cfg, this.engine.configStore.syncHome, this.engine.configStore.tempDir);
+      const roots = scanner.resolveProjectRoots();
+      const projDir = roots.get(projName);
+      if (!projName || !projDir || !fs.existsSync(projDir)) {
+        return sendJson(res, 404, { ok: false, error: 'Project not found on PC: ' + projName });
+      }
+      const st = this.engine.configStore.loadState();
+      const pState = (st.projectStates && st.projectStates[projName]) || {};
+      const limitMb = effectiveMaxFileSizeMb(cfg, proj);
+      const ignores = mergeGitIgnorePatterns(projDir, cfg.ignorePatterns, proj && proj.customIgnores);
+      const nextStatCache = {};
+      const protectedKeys = new Set();
+      const localItems = scanProjectWithGitSha1(
+        projDir, projName, cfg, ignores, protectedKeys, pState.statCache || null, nextStatCache, limitMb
+      );
+      if (!st.projectStates[projName]) {
+        st.projectStates[projName] = {
+          lastSyncAt: 0, githubRepo: (proj && proj.githubRepo) || '', githubBranch: (proj && proj.githubBranch) || 'main',
+          lastCommitSha: '', lastSummary: '', lastError: '', baseEntries: {}, statCache: nextStatCache
+        };
+      } else {
+        st.projectStates[projName].statCache = nextStatCache;
+      }
+      try { this.engine.configStore.saveState(st); } catch {}
+      const entries = {};
+      for (const [k, v] of localItems.entries()) {
+        entries[k] = { ...v.entry };
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        project: projName,
+        maxFileSizeMb: limitMb,
+        updatedAt: Date.now(),
+        updatedByDeviceId: cfg.deviceId,
+        updatedByDeviceName: cfg.deviceName,
+        entries
+      });
+    }
+
+    if (req.method === 'POST' && pathname === '/lan/project/download') {
+      const rawBody = await readReqBody(req, 1024 * 1024);
+      const body = rawBody.length ? JSON.parse(rawBody.toString('utf8')) : {};
+      const projName = String(body.project || '').trim();
+      const key = String(body.key || '');
+      const expectedPrefix = `${FILES_PREFIX}${projName}/`;
+      if (!projName || !isValidSyncKey(key) || !key.startsWith(expectedPrefix)) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid project file key' });
+      }
+      const scanner = new LocalScanner(cfg, this.engine.configStore.syncHome, this.engine.configStore.tempDir);
+      const target = scanner.resolveLocalTarget(key);
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        return sendJson(res, 404, { ok: false, error: 'File not found on PC: ' + key });
+      }
+      const bytes = fs.readFileSync(target);
+      const acceptGz = String(req.headers['accept-encoding'] || '').includes('gzip');
+      const alreadyCompressed = /\.(zip|gz|tgz|xz|bz2|7z|jar|apk|png|jpg|jpeg|webp|mp4|webm|woff2)$/i.test(key);
+      if (acceptGz && !alreadyCompressed && bytes.length >= GZIP_MIN_BYTES) {
+        const gz = zlib.gzipSync(bytes, { level: 4 });
+        if (gz.length < bytes.length * 0.9) {
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Encoding': 'gzip',
+            'Content-Length': gz.length,
+            'X-Agy-Raw-Length': String(bytes.length),
+            'Cache-Control': 'no-store'
+          });
+          res.end(gz);
+          return;
+        }
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': bytes.length,
+        'Cache-Control': 'no-store'
+      });
+      res.end(bytes);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/lan/project/upload') {
+      if (this.engine.running) {
+        return sendJson(res, 409, { ok: false, error: 'PC sync is busy; retry shortly' });
+      }
+      const projName = decodeURIComponent(String(req.headers['x-agy-project'] || '')).trim();
+      const key = decodeURIComponent(String(req.headers['x-agy-key'] || ''));
+      const mtimeMs = Number(req.headers['x-agy-mtime'] || Date.now());
+      const encoding = String(req.headers['x-agy-encoding'] || '').toLowerCase();
+      const peerName = String(req.headers['x-agy-device-name'] || 'Android');
+      const expectedPrefix = `${FILES_PREFIX}${projName}/`;
+      if (!projName || !isValidSyncKey(key) || !key.startsWith(expectedPrefix)) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid project upload key: ' + key });
+      }
+      let rawBytes = await readReqBody(req, MAX_UPLOAD_BYTES);
+      if (encoding === 'gzip') {
+        rawBytes = zlib.gunzipSync(rawBytes);
+      }
+      const scanner = new LocalScanner(cfg, this.engine.configStore.syncHome, this.engine.configStore.tempDir);
+      try {
+        const existingPath = scanner.resolveLocalTarget(key);
+        if (fs.existsSync(existingPath) && fs.statSync(existingPath).isFile()) {
+          scanner.saveConflictBackup(key, fs.readFileSync(existingPath), false, cfg.deviceName);
+        }
+      } catch {}
+      scanner.writePulledItem(key, rawBytes, mtimeMs);
+      const newSha = gitBlobSha1(rawBytes);
+      const st = this.engine.configStore.loadState();
+      if (!st.projectStates[projName]) {
+        st.projectStates[projName] = {
+          lastSyncAt: 0, githubRepo: '', githubBranch: 'main', lastCommitSha: '',
+          lastSummary: '', lastError: '', baseEntries: {}, statCache: {}
+        };
+      }
+      const ps = st.projectStates[projName];
+      if (!ps.statCache) ps.statCache = {};
+      ps.statCache[key] = { size: rawBytes.length, mtimeMs: Math.round(mtimeMs), rawSha: newSha };
+      ps.lastSyncAt = Date.now();
+      ps.lastSummary = `LAN received ${key.slice(expectedPrefix.length)} from ${peerName}`;
+      this.engine.configStore.saveState(st);
+      this.engine.log(`[LAN] ↓ [${projName}] Received ${key.slice(expectedPrefix.length)} from ${peerName} (${(rawBytes.length / 1024).toFixed(1)} KB)`);
+      return sendJson(res, 200, { ok: true, key, sha256: newSha });
+    }
+
+    if (req.method === 'POST' && pathname === '/lan/project/delete') {
+      if (this.engine.running) {
+        return sendJson(res, 409, { ok: false, error: 'PC sync is busy; retry shortly' });
+      }
+      const rawBody = await readReqBody(req, 512 * 1024);
+      const body = rawBody.length ? JSON.parse(rawBody.toString('utf8')) : {};
+      const projName = String(body.project || '').trim();
+      const key = String(body.key || '');
+      const expectedPrefix = `${FILES_PREFIX}${projName}/`;
+      if (!projName || !isValidSyncKey(key) || !key.startsWith(expectedPrefix)) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid project delete key' });
+      }
+      if (cfg.propagateDeletes) {
+        const scanner = new LocalScanner(cfg, this.engine.configStore.syncHome, this.engine.configStore.tempDir);
+        scanner.trashLocalItem(key);
+        const st = this.engine.configStore.loadState();
+        if (st.projectStates && st.projectStates[projName]) {
+          if (st.projectStates[projName].statCache) delete st.projectStates[projName].statCache[key];
+        }
+        this.engine.configStore.saveState(st);
+        this.engine.log(`[LAN] [${projName}] Removed ${key.slice(expectedPrefix.length)} (moved to .sync-trash)`);
+      }
+      return sendJson(res, 200, { ok: true });
     }
 
     if (req.method === 'GET' && pathname === '/lan/manifest') {

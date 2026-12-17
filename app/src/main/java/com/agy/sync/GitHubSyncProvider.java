@@ -37,7 +37,11 @@ public final class GitHubSyncProvider implements SyncProvider {
     /** Cached repo path -> git blob sha from the latest recursive tree fetch. */
     private final Map<String, String> remoteTreeShas = new HashMap<>();
     private SyncManifest lastRemoteManifest = new SyncManifest();
+    private String lastHeadSha = "";
+    private boolean treeLoaded = false;
+    private boolean usedFastPath = false;
     private volatile boolean authVerified = false;
+    private volatile java.util.concurrent.atomic.AtomicBoolean cancelFlag = null;
     private static final int BATCH_MAX_FILES = 20;
     private static final long BATCH_MAX_BYTES = 4L * 1024L * 1024L;
     private static final int CHUNK_SIZE_BYTES = 512 * 1024;
@@ -80,6 +84,26 @@ public final class GitHubSyncProvider implements SyncProvider {
         return SyncConfig.PROVIDER_GITHUB;
     }
 
+    public void setCancelFlag(java.util.concurrent.atomic.AtomicBoolean flag) {
+        this.cancelFlag = flag;
+    }
+
+    public String getStoreCacheKey() {
+        return "github:" + owner + "/" + repo + "@" + branch + "/" + basePath;
+    }
+
+    public String getLastHeadSha() {
+        return lastHeadSha;
+    }
+
+    public SyncManifest getLastRemoteManifest() {
+        return lastRemoteManifest;
+    }
+
+    public boolean didUseFastPath() {
+        return usedFastPath;
+    }
+
     private Map<String, String> authHeaders() {
         Map<String, String> h = new HashMap<>();
         h.put("Authorization", "Bearer " + token);
@@ -117,16 +141,36 @@ public final class GitHubSyncProvider implements SyncProvider {
         }
     }
 
+    private void ensureTreeLoaded() throws IOException {
+        if (treeLoaded || lastHeadSha == null || lastHeadSha.isEmpty()) return;
+        String treeSha = getCommitTreeSha(lastHeadSha);
+        loadRecursiveTree(treeSha);
+        treeLoaded = true;
+    }
+
     @Override
     public SyncManifest fetchRemoteManifest() throws IOException {
+        return fetchRemoteManifest("", null);
+    }
+
+    public SyncManifest fetchRemoteManifest(String cachedHeadSha, SyncManifest cachedManifest) throws IOException {
         remoteTreeShas.clear();
+        treeLoaded = false;
+        usedFastPath = false;
         String commitSha = getBranchHeadSha();
+        lastHeadSha = commitSha != null ? commitSha : "";
         if (commitSha == null) {
             // Empty repository or branch doesn't exist yet
-            return new SyncManifest();
+            lastRemoteManifest = new SyncManifest();
+            return lastRemoteManifest;
         }
-        String treeSha = getCommitTreeSha(commitSha);
-        loadRecursiveTree(treeSha);
+        if (cachedHeadSha != null && !cachedHeadSha.isEmpty()
+                && commitSha.equals(cachedHeadSha) && cachedManifest != null) {
+            lastRemoteManifest = cachedManifest;
+            usedFastPath = true;
+            return lastRemoteManifest;
+        }
+        ensureTreeLoaded();
 
         String manifestRepoPath = repoFilePath(SyncManifest.MANIFEST_FILENAME);
         String blobSha = remoteTreeShas.get(manifestRepoPath);
@@ -145,6 +189,9 @@ public final class GitHubSyncProvider implements SyncProvider {
         IOException lastEx = null;
         SyncHttp.Response lastResp = null;
         for (int attempt = 0; attempt <= 3; attempt++) {
+            if (cancelFlag != null && cancelFlag.get()) {
+                throw new IOException("Sync cancelled by user");
+            }
             try {
                 SyncHttp.Response r = SyncHttp.request(method, url, authHeaders(), body, contentType,
                         uploadListener, downloadListener);
@@ -184,6 +231,9 @@ public final class GitHubSyncProvider implements SyncProvider {
     }
 
     private byte[] downloadSingleRepoPath(String repoPath, String label, SyncHttp.TransferListener listener) throws IOException {
+        if (!treeLoaded && lastHeadSha != null && !lastHeadSha.isEmpty()) {
+            ensureTreeLoaded();
+        }
         String blobSha = remoteTreeShas.get(repoPath);
         if (blobSha != null) {
             return downloadBlobBySha(blobSha, listener);
@@ -257,6 +307,9 @@ public final class GitHubSyncProvider implements SyncProvider {
             String summaryMessage,
             ProgressCallback progress
     ) throws IOException {
+        if (!treeLoaded && lastHeadSha != null && !lastHeadSha.isEmpty()) {
+            ensureTreeLoaded();
+        }
         String headSha = getBranchHeadSha();
         if (headSha == null) {
             headSha = bootstrapBranch();
@@ -545,10 +598,12 @@ public final class GitHubSyncProvider implements SyncProvider {
             }
             headSha = newCommitSha;
             baseTreeSha = newTreeSha;
+            lastHeadSha = headSha;
             if (rich != null && batches.size() > 1) {
                 rich.onLog("✓ Saved batch " + (bIdx + 1) + "/" + batches.size() + " to GitHub (" + done + "/" + totalOps + " files)");
             }
         }
+        lastHeadSha = headSha;
         lastRemoteManifest = newManifest;
     }
 

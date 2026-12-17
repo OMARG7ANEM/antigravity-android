@@ -56,20 +56,31 @@ public final class SyncConfig {
         public final String githubToken;
         /** Per-device sync mode: "bidirectional" (default), "pull_only", or "push_only". */
         public final String syncDirection;
+        /** Optional per-project max file size override in MB (0 = inherit global cfg.maxFileSizeMb). */
+        public final int maxFileSizeMb;
+        /** Optional per-project extra ignore patterns (supports !negation). */
+        public final List<String> customIgnores;
 
         public ProjectMapping(String name, String localPath) {
-            this(name, localPath, true, "", "main", "", "", "bidirectional");
+            this(name, localPath, true, "", "main", "", "", "bidirectional", 0, null);
         }
 
         public ProjectMapping(String name, String localPath, boolean enabled,
                               String githubRepo, String githubBranch,
                               String githubBasePath, String githubToken) {
-            this(name, localPath, enabled, githubRepo, githubBranch, githubBasePath, githubToken, "bidirectional");
+            this(name, localPath, enabled, githubRepo, githubBranch, githubBasePath, githubToken, "bidirectional", 0, null);
         }
 
         public ProjectMapping(String name, String localPath, boolean enabled,
                               String githubRepo, String githubBranch,
                               String githubBasePath, String githubToken, String syncDirection) {
+            this(name, localPath, enabled, githubRepo, githubBranch, githubBasePath, githubToken, syncDirection, 0, null);
+        }
+
+        public ProjectMapping(String name, String localPath, boolean enabled,
+                              String githubRepo, String githubBranch,
+                              String githubBasePath, String githubToken, String syncDirection,
+                              int maxFileSizeMb, List<String> customIgnores) {
             this.name = name;
             this.localPath = localPath != null ? localPath : "";
             this.enabled = enabled;
@@ -79,6 +90,13 @@ public final class SyncConfig {
             this.githubBasePath = cleanOptionalBasePath(githubBasePath);
             this.githubToken = githubToken != null ? githubToken.trim() : "";
             this.syncDirection = normalizeProjectSyncDirection(syncDirection);
+            this.maxFileSizeMb = maxFileSizeMb > 0 ? clamp(maxFileSizeMb, 1, 200) : 0;
+            this.customIgnores = new ArrayList<>();
+            if (customIgnores != null) {
+                for (String ig : customIgnores) {
+                    if (ig != null && !ig.trim().isEmpty()) this.customIgnores.add(ig.trim());
+                }
+            }
         }
 
         public boolean hasDedicatedRepo() {
@@ -97,6 +115,10 @@ public final class SyncConfig {
                 obj.put("githubBasePath", githubBasePath);
                 obj.put("githubToken", githubToken);
                 obj.put("syncDirection", syncDirection);
+                obj.put("maxFileSizeMb", maxFileSizeMb);
+                JSONArray ci = new JSONArray();
+                for (String ig : customIgnores) ci.put(ig);
+                obj.put("customIgnores", ci);
             } catch (Exception ignored) {
             }
             return obj;
@@ -113,6 +135,10 @@ public final class SyncConfig {
                 obj.put("githubBranch", githubBranch);
                 obj.put("githubBasePath", githubBasePath);
                 obj.put("syncDirection", syncDirection);
+                obj.put("maxFileSizeMb", maxFileSizeMb);
+                JSONArray ci = new JSONArray();
+                for (String ig : customIgnores) ci.put(ig);
+                obj.put("customIgnores", ci);
                 obj.put("hasGithubToken", !githubToken.isEmpty());
                 obj.put("githubTokenMasked", maskSecret(githubToken));
             } catch (Exception ignored) {
@@ -164,7 +190,9 @@ public final class SyncConfig {
     public boolean autoSyncEnabled = false;
     public int autoSyncIntervalMinutes = 15;
     public boolean watchSyncEnabled = false;
+    public boolean watchProjectsEnabled = false;
     public int watchDebounceSeconds = 15;
+    public boolean wifiOnlyProjects = false;
     public boolean notifyOnPull = true;
     public boolean autoRefreshChats = true;
 
@@ -173,6 +201,7 @@ public final class SyncConfig {
     public String lanPeerUrl = "";
     public String lanSyncSecret = "";
     public boolean lanFallbackToCloud = true;
+    public boolean lanSyncProjects = true;
 
     // Global GitHub provider (chats + fallback projects + default PAT for all project repos)
     public String githubRepo = "";
@@ -226,7 +255,9 @@ public final class SyncConfig {
         cfg.autoSyncEnabled = prefs.getBoolean("autoSyncEnabled", false);
         cfg.autoSyncIntervalMinutes = clamp(prefs.getInt("autoSyncIntervalMinutes", 15), 1, 1440);
         cfg.watchSyncEnabled = prefs.getBoolean("watchSyncEnabled", false);
+        cfg.watchProjectsEnabled = prefs.getBoolean("watchProjectsEnabled", false);
         cfg.watchDebounceSeconds = clamp(prefs.getInt("watchDebounceSeconds", 15), 5, 120);
+        cfg.wifiOnlyProjects = prefs.getBoolean("wifiOnlyProjects", false);
         cfg.notifyOnPull = prefs.getBoolean("notifyOnPull", true);
         cfg.autoRefreshChats = prefs.getBoolean("autoRefreshChats", true);
 
@@ -234,6 +265,7 @@ public final class SyncConfig {
         cfg.lanPeerUrl = safe(prefs.getString("lanPeerUrl", "")).trim();
         cfg.lanSyncSecret = safe(prefs.getString("lanSyncSecret", "")).trim();
         cfg.lanFallbackToCloud = prefs.getBoolean("lanFallbackToCloud", true);
+        cfg.lanSyncProjects = prefs.getBoolean("lanSyncProjects", true);
 
         cfg.githubRepo = safe(prefs.getString("githubRepo", ""));
         cfg.githubBranch = nonEmptyOr(prefs.getString("githubBranch", "main"), "main");
@@ -287,7 +319,9 @@ public final class SyncConfig {
         ed.putBoolean("autoSyncEnabled", autoSyncEnabled);
         ed.putInt("autoSyncIntervalMinutes", clamp(autoSyncIntervalMinutes, 1, 1440));
         ed.putBoolean("watchSyncEnabled", watchSyncEnabled);
+        ed.putBoolean("watchProjectsEnabled", watchProjectsEnabled);
         ed.putInt("watchDebounceSeconds", clamp(watchDebounceSeconds, 5, 120));
+        ed.putBoolean("wifiOnlyProjects", wifiOnlyProjects);
         ed.putBoolean("notifyOnPull", notifyOnPull);
         ed.putBoolean("autoRefreshChats", autoRefreshChats);
 
@@ -295,6 +329,7 @@ public final class SyncConfig {
         ed.putString("lanPeerUrl", cleanLanUrl(lanPeerUrl));
         ed.putString("lanSyncSecret", safe(lanSyncSecret).trim());
         ed.putBoolean("lanFallbackToCloud", lanFallbackToCloud);
+        ed.putBoolean("lanSyncProjects", lanSyncProjects);
 
         ed.putString("githubRepo", safe(githubRepo).trim());
         ed.putString("githubBranch", nonEmptyOr(githubBranch, "main"));
@@ -363,13 +398,16 @@ public final class SyncConfig {
         if (obj.has("autoSyncEnabled")) autoSyncEnabled = obj.optBoolean("autoSyncEnabled", autoSyncEnabled);
         if (obj.has("autoSyncIntervalMinutes")) autoSyncIntervalMinutes = clamp(obj.optInt("autoSyncIntervalMinutes", autoSyncIntervalMinutes), 1, 1440);
         if (obj.has("watchSyncEnabled")) watchSyncEnabled = obj.optBoolean("watchSyncEnabled", watchSyncEnabled);
+        if (obj.has("watchProjectsEnabled")) watchProjectsEnabled = obj.optBoolean("watchProjectsEnabled", watchProjectsEnabled);
         if (obj.has("watchDebounceSeconds")) watchDebounceSeconds = clamp(obj.optInt("watchDebounceSeconds", watchDebounceSeconds), 5, 120);
+        if (obj.has("wifiOnlyProjects")) wifiOnlyProjects = obj.optBoolean("wifiOnlyProjects", wifiOnlyProjects);
         if (obj.has("notifyOnPull")) notifyOnPull = obj.optBoolean("notifyOnPull", notifyOnPull);
         if (obj.has("autoRefreshChats")) autoRefreshChats = obj.optBoolean("autoRefreshChats", autoRefreshChats);
 
         if (obj.has("lanSyncEnabled")) lanSyncEnabled = obj.optBoolean("lanSyncEnabled", lanSyncEnabled);
         if (obj.has("lanPeerUrl")) lanPeerUrl = cleanLanUrl(obj.optString("lanPeerUrl", ""));
         if (obj.has("lanFallbackToCloud")) lanFallbackToCloud = obj.optBoolean("lanFallbackToCloud", lanFallbackToCloud);
+        if (obj.has("lanSyncProjects")) lanSyncProjects = obj.optBoolean("lanSyncProjects", lanSyncProjects);
         if (obj.optBoolean("clearLanSyncSecret", false)) {
             lanSyncSecret = "";
         } else if (obj.has("lanSyncSecret")) {
@@ -444,7 +482,9 @@ public final class SyncConfig {
             if (arr != null) {
                 Map<String, String> existingTokens = new HashMap<>();
                 Map<String, String> existingDirs = new HashMap<>();
+                Map<String, ProjectMapping> existingByName = new HashMap<>();
                 for (ProjectMapping prev : projectMappings) {
+                    existingByName.put(prev.name, prev);
                     if (prev.githubToken != null && !prev.githubToken.isEmpty()) {
                         existingTokens.put(prev.name, prev.githubToken);
                     }
@@ -452,7 +492,7 @@ public final class SyncConfig {
                         existingDirs.put(prev.name, prev.syncDirection);
                     }
                 }
-                projectMappings = parseMappings(arr.toString(), existingTokens, existingDirs);
+                projectMappings = parseMappings(arr.toString(), existingTokens, existingDirs, existingByName);
             }
         }
         if (obj.has("ignorePatterns")) {
@@ -489,13 +529,16 @@ public final class SyncConfig {
             o.put("autoSyncEnabled", autoSyncEnabled);
             o.put("autoSyncIntervalMinutes", autoSyncIntervalMinutes);
             o.put("watchSyncEnabled", watchSyncEnabled);
+            o.put("watchProjectsEnabled", watchProjectsEnabled);
             o.put("watchDebounceSeconds", watchDebounceSeconds);
+            o.put("wifiOnlyProjects", wifiOnlyProjects);
             o.put("notifyOnPull", notifyOnPull);
             o.put("autoRefreshChats", autoRefreshChats);
 
             o.put("lanSyncEnabled", lanSyncEnabled);
             o.put("lanPeerUrl", lanPeerUrl);
             o.put("lanFallbackToCloud", lanFallbackToCloud);
+            o.put("lanSyncProjects", lanSyncProjects);
             o.put("hasLanSyncSecret", !safe(lanSyncSecret).trim().isEmpty());
             o.put("lanSyncSecretMasked", maskSecret(lanSyncSecret));
 
@@ -557,6 +600,13 @@ public final class SyncConfig {
             return project.githubToken.trim();
         }
         return githubToken != null ? githubToken.trim() : "";
+    }
+
+    public int effectiveMaxFileSizeMb(ProjectMapping project) {
+        if (project != null && project.maxFileSizeMb > 0) {
+            return clamp(project.maxFileSizeMb, 1, 200);
+        }
+        return clamp(maxFileSizeMb, 1, 200);
     }
 
     public boolean hasLanPeerConfigured() {
@@ -625,6 +675,12 @@ public final class SyncConfig {
 
     private static List<ProjectMapping> parseMappings(String json, Map<String, String> existingTokens,
                                                       Map<String, String> existingDirections) {
+        return parseMappings(json, existingTokens, existingDirections, null);
+    }
+
+    private static List<ProjectMapping> parseMappings(String json, Map<String, String> existingTokens,
+                                                      Map<String, String> existingDirections,
+                                                      Map<String, ProjectMapping> existingByName) {
         List<ProjectMapping> out = new ArrayList<>();
         if (json == null || json.trim().isEmpty()) return out;
         try {
@@ -653,8 +709,33 @@ public final class SyncConfig {
                     rawDir = existingDirections.get(name);
                 }
                 String finalDir = normalizeProjectSyncDirection(rawDir);
+                ProjectMapping prev = existingByName != null ? existingByName.get(name) : null;
+                int projMaxMb = item.has("maxFileSizeMb")
+                        ? item.optInt("maxFileSizeMb", 0)
+                        : (prev != null ? prev.maxFileSizeMb : 0);
+                List<String> projIgnores = new ArrayList<>();
+                if (item.has("customIgnores")) {
+                    JSONArray ciArr = item.optJSONArray("customIgnores");
+                    if (ciArr != null) {
+                        for (int k = 0; k < ciArr.length(); k++) {
+                            String v = ciArr.optString(k, "").trim();
+                            if (!v.isEmpty()) projIgnores.add(v);
+                        }
+                    } else {
+                        String ciStr = safe(item.optString("customIgnores", "")).trim();
+                        if (!ciStr.isEmpty()) {
+                            for (String part : ciStr.split("[\\r\\n,]+")) {
+                                String t = part.trim();
+                                if (!t.isEmpty()) projIgnores.add(t);
+                            }
+                        }
+                    }
+                } else if (prev != null && prev.customIgnores != null) {
+                    projIgnores.addAll(prev.customIgnores);
+                }
                 if (!path.isEmpty() || !ghRepo.isEmpty()) {
-                    out.add(new ProjectMapping(name, path, enabled, ghRepo, ghBranch, ghBase, finalTok, finalDir));
+                    out.add(new ProjectMapping(name, path, enabled, ghRepo, ghBranch, ghBase,
+                            finalTok, finalDir, projMaxMb, projIgnores));
                 }
             }
         } catch (Exception ignored) {

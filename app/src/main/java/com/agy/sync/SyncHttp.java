@@ -15,9 +15,22 @@ final class SyncHttp {
 
     static final int CONNECT_TIMEOUT_MS = 25_000;
     static final int READ_TIMEOUT_MS = 120_000;
-    private static final int UPLOAD_CHUNK_BYTES = 32 * 1024;
-    private static final int DOWNLOAD_CHUNK_BYTES = 16 * 1024;
+    private static final int UPLOAD_CHUNK_BYTES = 64 * 1024;
+    private static final int DOWNLOAD_CHUNK_BYTES = 32 * 1024;
     private static final long PROGRESS_THROTTLE_MS = 160L;
+    private static final java.util.Set<HttpURLConnection> ACTIVE_CONNS =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<HttpURLConnection, Boolean>());
+
+    /** Immediately disconnects all in-flight HTTP sockets when the user clicks Stop. */
+    static void abortActiveRequests() {
+        for (HttpURLConnection conn : ACTIVE_CONNS) {
+            try {
+                conn.disconnect();
+            } catch (Exception ignored) {
+            }
+        }
+        ACTIVE_CONNS.clear();
+    }
 
     interface TransferListener {
         void onBytes(long transferred, long total);
@@ -26,10 +39,16 @@ final class SyncHttp {
     static final class Response {
         final int code;
         final byte[] body;
+        final String contentType;
 
         Response(int code, byte[] body) {
+            this(code, body, "");
+        }
+
+        Response(int code, byte[] body, String contentType) {
             this.code = code;
             this.body = body != null ? body : new byte[0];
+            this.contentType = contentType != null ? contentType : "";
         }
 
         String text() {
@@ -57,6 +76,7 @@ final class SyncHttp {
         try {
             URL url = new URL(urlStr);
             conn = (HttpURLConnection) url.openConnection();
+            ACTIVE_CONNS.add(conn);
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
             conn.setInstanceFollowRedirects(true);
@@ -73,7 +93,9 @@ final class SyncHttp {
             }
 
             conn.setRequestProperty("User-Agent", "Antigravity-Android-Sync/1.0");
-            if (body != null && body.length >= 32 * 1024) {
+            // Always use a fresh TLS socket for write requests (POST/PUT/PATCH) so stale keep-alive
+            // connections never cause GitHub edge 401/503/Broken pipe failures.
+            if (body != null || "POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method) || "PATCH".equalsIgnoreCase(method)) {
                 conn.setRequestProperty("Connection", "close");
             }
             if (headers != null) {
@@ -109,11 +131,13 @@ final class SyncHttp {
 
             int code = conn.getResponseCode();
             long contentLen = conn.getContentLengthLong();
+            String respContentType = conn.getContentType();
             InputStream stream = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
             byte[] respBytes = readAll(stream, contentLen, downloadListener);
-            return new Response(code, respBytes);
+            return new Response(code, respBytes, respContentType);
         } finally {
             if (conn != null) {
+                ACTIVE_CONNS.remove(conn);
                 conn.disconnect();
             }
         }

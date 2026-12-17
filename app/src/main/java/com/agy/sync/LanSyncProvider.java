@@ -6,6 +6,7 @@ import org.json.JSONObject;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -16,13 +17,27 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
@@ -37,18 +52,72 @@ public final class LanSyncProvider implements SyncProvider {
     public static final int LAN_DISCOVERY_PORT = 45172;
     private static final String LAN_DISCOVER_MAGIC = "AGY_LAN_DISCOVER";
     private static final int GZIP_MIN_BYTES = 16 * 1024;
+    private static final int SMALL_CONCURRENCY = 4;
+    private static final long LARGE_FILE_BYTES = 256L * 1024L;
+    private static final Set<Socket> ACTIVE_SOCKETS =
+            Collections.newSetFromMap(new ConcurrentHashMap<Socket, Boolean>());
+
+    /** Immediately closes all in-flight LAN sockets when the user clicks Stop. */
+    public static void abortActiveSockets() {
+        for (Socket s : ACTIVE_SOCKETS) {
+            try { s.close(); } catch (Exception ignored) {}
+        }
+        ACTIVE_SOCKETS.clear();
+    }
+
+    public static final class PairCodeInfo {
+        public final String url;
+        public final String secret;
+        public final String deviceName;
+
+        public PairCodeInfo(String url, String secret, String deviceName) {
+            this.url = url;
+            this.secret = secret;
+            this.deviceName = deviceName;
+        }
+    }
+
+    /** Parses a 1-tap pairing code: agysync://pair?u=<url>&s=<secret>&n=<deviceName> */
+    public static PairCodeInfo parsePairCode(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        if (s.isEmpty()) return null;
+        int q = s.indexOf('?');
+        String query = q >= 0 ? s.substring(q + 1) : s;
+        String url = "";
+        String secret = "";
+        String name = "";
+        for (String part : query.split("&")) {
+            int eq = part.indexOf('=');
+            if (eq <= 0) continue;
+            String k = part.substring(0, eq).trim().toLowerCase(Locale.US);
+            String v = part.substring(eq + 1).trim();
+            try { v = URLDecoder.decode(v, "UTF-8"); } catch (Exception ignored) {}
+            if ("u".equals(k) || "url".equals(k)) url = cleanUrl(v);
+            else if ("s".equals(k) || "secret".equals(k)) secret = v.trim();
+            else if ("n".equals(k) || "name".equals(k)) name = v.trim();
+        }
+        if (url.isEmpty() || secret.isEmpty()) return null;
+        return new PairCodeInfo(url, secret, name);
+    }
 
     public static final class PingResult {
         public final boolean ok;
         public final String deviceName;
         public final long latencyMs;
         public final String message;
+        public final boolean supportsProjectSync;
 
         public PingResult(boolean ok, String deviceName, long latencyMs, String message) {
+            this(ok, deviceName, latencyMs, message, false);
+        }
+
+        public PingResult(boolean ok, String deviceName, long latencyMs, String message, boolean supportsProjectSync) {
             this.ok = ok;
             this.deviceName = deviceName;
             this.latencyMs = latencyMs;
             this.message = message;
+            this.supportsProjectSync = supportsProjectSync;
         }
     }
 
@@ -107,7 +176,11 @@ public final class LanSyncProvider implements SyncProvider {
             }
             JSONObject obj = new JSONObject(body);
             String peer = obj.optString("deviceName", "Laptop");
-            return new PingResult(true, peer, elapsed, "Connected to " + peer + " over Wi-Fi LAN (" + elapsed + " ms)");
+            boolean projOk = obj.optBoolean("supportsProjectSync", false);
+            return new PingResult(true, peer, elapsed,
+                    "Connected to " + peer + " over Wi-Fi LAN (" + elapsed + " ms"
+                            + (projOk ? ", chats + projects" : ", chats") + ")",
+                    projOk);
         } catch (Exception e) {
             return new PingResult(false, "", System.currentTimeMillis() - start,
                     "LAN unreachable: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
@@ -273,6 +346,404 @@ public final class LanSyncProvider implements SyncProvider {
         }
     }
 
+    // ---- Direct LAN Project File Sync (30-80 MB/s, zero GitHub timeouts) ----
+
+    public JSONObject syncSingleProjectOverLan(
+            final SyncConfig cfg,
+            final SyncConfig.ProjectMapping project,
+            final File projectDir,
+            final LocalSyncScanner scanner,
+            final SyncManifest.ProjectState projectState,
+            final String direction,
+            final boolean dryRun,
+            final SyncProvider.ProgressCallback progress,
+            final AtomicBoolean cancelFlag
+    ) {
+        final JSONObject result = new JSONObject();
+        try {
+            if (cancelFlag != null && cancelFlag.get()) throw new IOException("Sync cancelled by user");
+            result.put("name", project.name);
+            result.put("repo", project.githubRepo);
+            result.put("branch", project.githubBranch);
+            result.put("viaLan", true);
+
+            String currentLocalDir = projectDir != null ? projectDir.getAbsolutePath() : "";
+            boolean dirChanged = projectState.lastLocalDir != null && !projectState.lastLocalDir.isEmpty()
+                    && !projectState.lastLocalDir.equals(currentLocalDir);
+            boolean dirEmpty = (projectDir == null || !projectDir.isDirectory()
+                    || projectDir.listFiles() == null || projectDir.listFiles().length == 0);
+            if (dirChanged || (dirEmpty && !projectState.baseEntries.isEmpty())) {
+                projectState.baseEntries.clear();
+                projectState.statCache.clear();
+                projectState.lastCommitSha = "";
+            }
+
+            // 1. Fetch PC's live project manifest over LAN
+            String encName = URLEncoder.encode(project.name, "UTF-8").replace("+", "%20");
+            RawHttpResp mfResp = sendLanRequest("GET", "/lan/project/manifest?name=" + encName,
+                    null, null, 4000, 30000, null);
+            if (mfResp.status == 404) {
+                result.put("ok", false);
+                result.put("lanFallback", true);
+                result.put("error", "Project '" + project.name + "' not found on PC LAN peer");
+                result.put("message", project.name + ": not on PC LAN peer");
+                return result;
+            }
+            if (mfResp.status < 200 || mfResp.status >= 300) {
+                throw new IOException("LAN project manifest failed (" + mfResp.status + "): "
+                        + new String(mfResp.body, StandardCharsets.UTF_8));
+            }
+            JSONObject mfJson = new JSONObject(new String(mfResp.body, StandardCharsets.UTF_8));
+            final Map<String, SyncManifest.Entry> remoteEntries = new TreeMap<>();
+            long remoteTimeMs = mfJson.optLong("updatedAt", System.currentTimeMillis());
+            JSONObject entriesObj = mfJson.optJSONObject("entries");
+            int effectiveMaxMb = cfg.effectiveMaxFileSizeMb(project);
+            long maxBytes = Math.max(1L, (long) effectiveMaxMb) * 1024L * 1024L;
+            List<String> effectiveIgnores = SyncPathRules.mergeGitIgnorePatterns(projectDir, cfg.ignorePatterns, project.customIgnores);
+            if (entriesObj != null) {
+                Iterator<String> keys = entriesObj.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    if (!SyncPathRules.isValidSyncKey(k)) continue;
+                    String rel = shortProjectKey(k, project.name);
+                    if (rel.isEmpty() || SyncPathRules.isIgnoredFile(rel, effectiveIgnores)) continue;
+                    SyncManifest.Entry e = SyncManifest.Entry.fromJson(k, entriesObj.optJSONObject(k));
+                    if (e != null && !e.deleted && e.size <= maxBytes) {
+                        remoteEntries.put(k, e);
+                    }
+                }
+            }
+
+            // 2. Scan local project with stat cache + CRLF/LF alignment
+            Map<String, String> localLfShas = new HashMap<>();
+            Set<String> protectedLocalKeys = new HashSet<>();
+            final Map<String, SyncManifest.StatCacheEntry> nextStatCache = new ConcurrentHashMap<>();
+            final Map<String, LocalSyncScanner.LocalItem> localItems = GitRepoSyncHelper.scanProjectWithGitSha1(
+                    projectDir, project.name, cfg, effectiveIgnores, localLfShas, protectedLocalKeys,
+                    projectState.statCache, nextStatCache, effectiveMaxMb);
+            GitRepoSyncHelper.alignLineEndingShas(localItems, localLfShas, remoteEntries, projectState.baseEntries);
+            Map<String, SyncManifest.Entry> localEntries = new TreeMap<>();
+            for (Map.Entry<String, LocalSyncScanner.LocalItem> e : localItems.entrySet()) {
+                localEntries.put(e.getKey(), e.getValue().entry);
+            }
+
+            if (localEntries.isEmpty() && !remoteEntries.isEmpty() && !projectState.baseEntries.isEmpty()) {
+                projectState.baseEntries.clear();
+                projectState.lastCommitSha = "";
+            }
+
+            SyncConfig filesOnlyCfg = new SyncConfig();
+            filesOnlyCfg.syncChats = false;
+            filesOnlyCfg.syncFiles = true;
+            filesOnlyCfg.conflictPolicy = cfg.conflictPolicy;
+            filesOnlyCfg.propagateDeletes = cfg.propagateDeletes;
+            filesOnlyCfg.propagateChatDeletes = false;
+
+            SyncPlanner.Plan plan = SyncPlanner.plan(
+                    projectState.baseEntries, localEntries, remoteEntries, filesOnlyCfg,
+                    direction, null, protectedLocalKeys);
+
+            result.put("ok", true);
+            result.put("dryRun", dryRun);
+            result.put("plan", plan.toJson());
+            if (dryRun) {
+                result.put("message", project.name + " [LAN]: " + plan.summaryText() + " (" + plan.unchangedCount + " unchanged)");
+                return result;
+            }
+            if (!plan.hasChanges()) {
+                projectState.lastSyncAt = System.currentTimeMillis();
+                projectState.lastLocalDir = currentLocalDir;
+                projectState.lastSummary = "Up to date via LAN (" + plan.unchangedCount + " files)";
+                projectState.lastError = "";
+                projectState.baseEntries.clear();
+                for (Map.Entry<String, SyncManifest.Entry> e : remoteEntries.entrySet()) {
+                    if (!protectedLocalKeys.contains(e.getKey())) {
+                        projectState.baseEntries.put(e.getKey(), e.getValue().copy());
+                    }
+                }
+                projectState.statCache.clear();
+                projectState.statCache.putAll(nextStatCache);
+                result.put("message", project.name + ": " + projectState.lastSummary);
+                return result;
+            }
+
+            final Map<String, SyncPlanner.Conflict> conflictMap = new LinkedHashMap<>();
+            for (SyncPlanner.Conflict c : plan.conflicts) conflictMap.put(c.key, c);
+            final Map<String, SyncManifest.Entry> nextBase = new ConcurrentHashMap<>();
+            for (Map.Entry<String, SyncManifest.Entry> e : remoteEntries.entrySet()) {
+                if (!protectedLocalKeys.contains(e.getKey())) {
+                    nextBase.put(e.getKey(), e.getValue().copy());
+                }
+            }
+            final SyncProvider.RichProgressCallback rich = (progress instanceof SyncProvider.RichProgressCallback)
+                    ? (SyncProvider.RichProgressCallback) progress : null;
+            final int totalOps = plan.toPull.size() + plan.toDeleteLocal.size() + plan.toPush.size() + plan.toDeleteRemote.size();
+            final AtomicInteger stepCounter = new AtomicInteger(0);
+            final long finalRemoteTimeMs = remoteTimeMs;
+
+            // Pull from PC over LAN (small concurrent, large sequential)
+            List<String> smallPulls = new ArrayList<>();
+            List<String> largePulls = new ArrayList<>();
+            for (String key : plan.toPull) {
+                SyncManifest.Entry re = remoteEntries.get(key);
+                if (re != null && re.size >= LARGE_FILE_BYTES) largePulls.add(key);
+                else smallPulls.add(key);
+            }
+            if (!smallPulls.isEmpty()) {
+                runLanProjectPool(smallPulls, cancelFlag, new LanKeyWorker() {
+                    @Override
+                    public void run(String key) throws Exception {
+                        pullProjectFileOverLan(project, cfg, scanner, key, remoteEntries.get(key),
+                                conflictMap.get(key), localItems.get(key), nextStatCache, finalRemoteTimeMs,
+                                totalOps, stepCounter, progress, rich, cancelFlag);
+                    }
+                });
+            }
+            for (String key : largePulls) {
+                pullProjectFileOverLan(project, cfg, scanner, key, remoteEntries.get(key),
+                        conflictMap.get(key), localItems.get(key), nextStatCache, finalRemoteTimeMs,
+                        totalOps, stepCounter, progress, rich, cancelFlag);
+            }
+
+            // Local deletes
+            for (String key : plan.toDeleteLocal) {
+                if (cancelFlag != null && cancelFlag.get()) throw new IOException("Sync cancelled by user");
+                int cur = stepCounter.incrementAndGet();
+                if (progress != null) progress.onProgress("[LAN " + project.name + "] Removing " + shortProjectKey(key, project.name), cur, totalOps);
+                scanner.trashLocalItem(key, cfg);
+                nextBase.remove(key);
+                nextStatCache.remove(key);
+            }
+
+            // Push to PC over LAN (small concurrent, large sequential)
+            List<String> smallPushes = new ArrayList<>();
+            List<String> largePushes = new ArrayList<>();
+            for (String key : plan.toPush) {
+                LocalSyncScanner.LocalItem li = localItems.get(key);
+                if (li == null) continue;
+                if (li.entry.size >= LARGE_FILE_BYTES) largePushes.add(key);
+                else smallPushes.add(key);
+            }
+            if (!smallPushes.isEmpty()) {
+                runLanProjectPool(smallPushes, cancelFlag, new LanKeyWorker() {
+                    @Override
+                    public void run(String key) throws Exception {
+                        pushProjectFileOverLan(project, localItems.get(key), nextBase,
+                                totalOps, stepCounter, progress, rich, cancelFlag);
+                    }
+                });
+            }
+            for (String key : largePushes) {
+                pushProjectFileOverLan(project, localItems.get(key), nextBase,
+                        totalOps, stepCounter, progress, rich, cancelFlag);
+            }
+
+            // Remote deletes on PC over LAN
+            for (String delKey : plan.toDeleteRemote) {
+                if (cancelFlag != null && cancelFlag.get()) throw new IOException("Sync cancelled by user");
+                int cur = stepCounter.incrementAndGet();
+                if (progress != null) progress.onProgress("[LAN " + project.name + "] Deleting on PC " + shortProjectKey(delKey, project.name), cur, totalOps);
+                deleteProjectFileOverLan(project.name, delKey);
+                nextBase.remove(delKey);
+            }
+
+            String sumTxt = plan.summaryText() + " via LAN";
+            projectState.lastSyncAt = System.currentTimeMillis();
+            projectState.lastLocalDir = currentLocalDir;
+            // Clear lastCommitSha after LAN edits so a future GitHub sync compares actual Git blob SHAs cleanly
+            projectState.lastCommitSha = "";
+            projectState.lastSummary = sumTxt;
+            projectState.lastError = "";
+            projectState.baseEntries.clear();
+            projectState.baseEntries.putAll(nextBase);
+            projectState.statCache.clear();
+            projectState.statCache.putAll(nextStatCache);
+            result.put("message", project.name + ": " + sumTxt);
+        } catch (Exception e) {
+            String err = (cancelFlag != null && cancelFlag.get())
+                    ? "Sync cancelled by user"
+                    : (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+            projectState.lastError = err;
+            try {
+                result.put("ok", false);
+                result.put("error", err);
+                result.put("cancelled", cancelFlag != null && cancelFlag.get());
+                result.put("message", project.name + " [LAN] failed: " + err);
+            } catch (Exception ignored) {
+            }
+        }
+        return result;
+    }
+
+    private interface LanKeyWorker {
+        void run(String key) throws Exception;
+    }
+
+    private void runLanProjectPool(List<String> keys, final AtomicBoolean cancelFlag, final LanKeyWorker worker) throws Exception {
+        int threads = Math.min(SMALL_CONCURRENCY, keys.size());
+        if (threads <= 1) {
+            for (String k : keys) worker.run(k);
+            return;
+        }
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<Void>> futures = new ArrayList<>();
+            for (final String key : keys) {
+                futures.add(pool.submit(new Callable<Void>() {
+                    @Override
+                    public Void call() throws Exception {
+                        if (cancelFlag != null && cancelFlag.get()) throw new IOException("Sync cancelled by user");
+                        worker.run(key);
+                        return null;
+                    }
+                }));
+            }
+            for (Future<Void> f : futures) {
+                try {
+                    f.get();
+                } catch (java.util.concurrent.ExecutionException ee) {
+                    Throwable cause = ee.getCause();
+                    if (cause instanceof Exception) throw (Exception) cause;
+                    throw new IOException(cause != null ? cause.getMessage() : ee.getMessage(), cause);
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private void pullProjectFileOverLan(
+            final SyncConfig.ProjectMapping project, final SyncConfig cfg, final LocalSyncScanner scanner,
+            final String key, final SyncManifest.Entry remoteEntry,
+            final SyncPlanner.Conflict conflict, final LocalSyncScanner.LocalItem localBefore,
+            final Map<String, SyncManifest.StatCacheEntry> nextStatCache, final long remoteTimeMs,
+            final int totalOps, final AtomicInteger stepCounter,
+            final SyncProvider.ProgressCallback progress, final SyncProvider.RichProgressCallback rich,
+            final AtomicBoolean cancelFlag
+    ) throws Exception {
+        if (cancelFlag != null && cancelFlag.get()) throw new IOException("Sync cancelled by user");
+        final int curStep = stepCounter.incrementAndGet();
+        final String rel = shortProjectKey(key, project.name);
+        final long estSize = remoteEntry != null ? remoteEntry.size : 0L;
+        if (rich != null) {
+            rich.onFileProgress("[LAN " + project.name + "] Pulling " + rel, curStep, totalOps,
+                    "pull", project.name + "/" + rel, 0L, estSize, 0);
+        } else if (progress != null) {
+            progress.onProgress("[LAN " + project.name + "] Pulling " + rel, curStep, totalOps);
+        }
+        JSONObject reqBody = new JSONObject();
+        reqBody.put("project", project.name);
+        reqBody.put("key", key);
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Content-Type", "application/json; charset=utf-8");
+        headers.put("Accept-Encoding", "gzip");
+        RawHttpResp resp = sendLanRequest(
+                "POST", "/lan/project/download", headers,
+                reqBody.toString().getBytes(StandardCharsets.UTF_8),
+                4000, 120000,
+                rich == null ? null : new SyncHttp.TransferListener() {
+                    @Override
+                    public void onBytes(long loaded, long total) {
+                        long denom = total > 0 ? total : (estSize > 0 ? estSize : loaded);
+                        int pct = denom > 0 ? (int) Math.min(100L, (loaded * 100L) / denom) : 0;
+                        rich.onFileProgress("[LAN " + project.name + "] Pulling " + rel, curStep, totalOps,
+                                "pull", project.name + "/" + rel, loaded, denom, pct);
+                    }
+                });
+        if (resp.status < 200 || resp.status >= 300) {
+            throw new IOException("LAN project download failed (" + resp.status + ") for " + rel);
+        }
+        byte[] bytes = "gzip".equalsIgnoreCase(resp.headers.get("content-encoding")) ? gunzip(resp.body) : resp.body;
+        if (conflict != null && localBefore != null) {
+            scanner.saveConflictBackup(key, localBefore.readBytes(), "keep_both".equals(conflict.resolution), cfg.deviceName, cfg);
+        }
+        long writeTime = (remoteEntry != null && remoteEntry.mtimeMs > 0) ? remoteEntry.mtimeMs : remoteTimeMs;
+        scanner.writePulledItem(key, bytes, writeTime, cfg);
+        String pulledSha = GitRepoSyncHelper.gitBlobSha1(bytes);
+        nextStatCache.put(key, new SyncManifest.StatCacheEntry(bytes.length, writeTime, pulledSha, pulledSha));
+        if (rich != null) {
+            rich.onFileProgress("[LAN " + project.name + "] Pulled " + rel, curStep, totalOps,
+                    "pull", project.name + "/" + rel, bytes.length, bytes.length, 100);
+            rich.onLog("↓ [LAN " + project.name + "] Pulled " + rel + " (" + SyncHttp.formatBytes(bytes.length) + ") [" + curStep + "/" + totalOps + "]");
+        }
+    }
+
+    private void pushProjectFileOverLan(
+            final SyncConfig.ProjectMapping project, final LocalSyncScanner.LocalItem item,
+            final Map<String, SyncManifest.Entry> nextBase,
+            final int totalOps, final AtomicInteger stepCounter,
+            final SyncProvider.ProgressCallback progress, final SyncProvider.RichProgressCallback rich,
+            final AtomicBoolean cancelFlag
+    ) throws Exception {
+        if (cancelFlag != null && cancelFlag.get()) throw new IOException("Sync cancelled by user");
+        final int curStep = stepCounter.incrementAndGet();
+        final String key = item.entry.key;
+        final String rel = shortProjectKey(key, project.name);
+        final byte[] raw = item.readBytes();
+        byte[] wire = raw;
+        String enc = "";
+        String lowerRel = rel.toLowerCase(Locale.US);
+        boolean alreadyCompressed = lowerRel.endsWith(".zip") || lowerRel.endsWith(".gz") || lowerRel.endsWith(".jar")
+                || lowerRel.endsWith(".apk") || lowerRel.endsWith(".png") || lowerRel.endsWith(".jpg");
+        if (!alreadyCompressed && raw.length >= GZIP_MIN_BYTES) {
+            byte[] gz = tryGzip(raw);
+            if (gz != null && gz.length < (raw.length * 9) / 10) {
+                wire = gz;
+                enc = "gzip";
+            }
+        }
+        if (rich != null) {
+            rich.onFileProgress("[LAN " + project.name + "] Uploading " + rel, curStep, totalOps,
+                    "upload", project.name + "/" + rel, 0L, wire.length, 0);
+        } else if (progress != null) {
+            progress.onProgress("[LAN " + project.name + "] Uploading " + rel, curStep, totalOps);
+        }
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Content-Type", "application/octet-stream");
+        headers.put("X-Agy-Project", URLEncoder.encode(project.name, "UTF-8").replace("+", "%20"));
+        headers.put("X-Agy-Key", URLEncoder.encode(key, "UTF-8").replace("+", "%20"));
+        headers.put("X-Agy-Mtime", String.valueOf(item.entry.mtimeMs > 0 ? item.entry.mtimeMs : System.currentTimeMillis()));
+        headers.put("X-Agy-Device-Name", deviceName);
+        if (!enc.isEmpty()) headers.put("X-Agy-Encoding", enc);
+        RawHttpResp resp = sendLanRequest("POST", "/lan/project/upload", headers, wire, 4000, 120000, null);
+        if (resp.status < 200 || resp.status >= 300) {
+            throw new IOException("LAN project upload failed (" + resp.status + ") for " + rel + ": "
+                    + new String(resp.body, StandardCharsets.UTF_8));
+        }
+        SyncManifest.Entry updated = item.entry.copy();
+        updated.sha256 = GitRepoSyncHelper.gitBlobSha1(raw);
+        nextBase.put(key, updated);
+        if (rich != null) {
+            rich.onFileProgress("[LAN " + project.name + "] Uploaded " + rel, curStep, totalOps,
+                    "upload", project.name + "/" + rel, raw.length, raw.length, 100);
+            rich.onLog("↑ [LAN " + project.name + "] Uploaded " + rel + " (" + SyncHttp.formatBytes(raw.length) + ") [" + curStep + "/" + totalOps + "]");
+        }
+    }
+
+    private void deleteProjectFileOverLan(String projectName, String key) throws IOException {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("project", projectName);
+            obj.put("key", key);
+            Map<String, String> headers = new LinkedHashMap<>();
+            headers.put("Content-Type", "application/json; charset=utf-8");
+            RawHttpResp resp = sendLanRequest("POST", "/lan/project/delete", headers,
+                    obj.toString().getBytes(StandardCharsets.UTF_8), 4000, 15000, null);
+            if (resp.status < 200 || resp.status >= 300) {
+                throw new IOException("LAN project delete failed (" + resp.status + ")");
+            }
+        } catch (IOException io) {
+            throw io;
+        } catch (Exception e) {
+            throw new IOException("LAN project delete error: " + e.getMessage(), e);
+        }
+    }
+
+    private static String shortProjectKey(String key, String projectName) {
+        String prefix = SyncPathRules.FILES_PREFIX + projectName + "/";
+        return key != null && key.startsWith(prefix) ? key.substring(prefix.length()) : (key != null ? key : "");
+    }
+
     /**
      * Broadcasts a UDP discovery ping on local Wi-Fi to automatically find the PC's
      * LAN Fast-Sync URL (zero secrets transmitted).
@@ -360,6 +831,7 @@ public final class LanSyncProvider implements SyncProvider {
         }
 
         Socket sock = new Socket();
+        ACTIVE_SOCKETS.add(sock);
         try {
             sock.connect(new InetSocketAddress(resolved, port), connectMs);
             sock.setSoTimeout(readMs);
@@ -421,6 +893,7 @@ public final class LanSyncProvider implements SyncProvider {
             }
             return new RawHttpResp(statusCode, respHeaders, bodyBytes);
         } finally {
+            ACTIVE_SOCKETS.remove(sock);
             try { sock.close(); } catch (Exception ignored) {}
         }
     }

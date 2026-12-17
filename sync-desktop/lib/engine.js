@@ -43,6 +43,7 @@ const {
   detectGitHubRemote,
   discoverAllProjects,
   testProjectRepo,
+  prefetchProjectHeads,
   syncSingleProjectRepo
 } = require('./providers/github-project');
 const maintenance = require('./maintenance');
@@ -94,6 +95,9 @@ class SyncEngine extends EventEmitter {
     this.watchHandle = null;
     this.watchTimer = null;
     this.watchBusyRetries = 0;
+    this.projectWatchHandles = new Map();
+    this.projectWatchTimer = null;
+    this.pendingWatchProjects = new Set();
     this.lastSyncFinishMs = 0;
     this.activeAbort = null;
     this.activeConflict = null;
@@ -213,6 +217,7 @@ class SyncEngine extends EventEmitter {
       projectStates,
       pendingConflict: this.activeConflict ? this.activeConflict.payload : null,
       watchSyncActive: Boolean(this.watchHandle),
+      watchProjectsActive: this.projectWatchHandles.size > 0,
       lanInfo: this.lanServer.getInfo(),
       logs: [...this.logs]
     };
@@ -245,24 +250,77 @@ class SyncEngine extends EventEmitter {
   rescheduleWatchSync() {
     this.stopWatchSync();
     const cfg = this.configStore.loadConfig();
-    if (!cfg.watchSyncEnabled || !cfg.syncChats || !cfg.appDataDir) return;
-    const convDir = path.join(cfg.appDataDir, 'conversations');
-    if (!fs.existsSync(convDir)) return;
     const debounceMs = Math.max(5, Number(cfg.watchDebounceSeconds || 15)) * 1000;
-    try {
-      this.watchHandle = fs.watch(convDir, (eventType, filename) => {
-        const name = String(filename || '');
-        if (!name || name.endsWith('.agysync-tmp') || name.endsWith('-shm')) return;
-        if (!name.endsWith('.db') && !name.endsWith('.db-wal') && !name.endsWith('.pb')) return;
-        if (this.running || (Date.now() - this.lastSyncFinishMs) < 4000) return;
-        this._scheduleWatchTrigger(convDir, debounceMs);
-      });
-      if (this.watchHandle.unref) this.watchHandle.unref();
-      this.log(`[Watch] Smart Watch Sync active on conversations/ (${Math.round(debounceMs / 1000)}s idle debounce)`);
-    } catch (e) {
-      this.log(`[WARN] Smart Watch Sync unavailable: ${e && e.message ? e.message : e}`);
-      this.watchHandle = null;
+    if (cfg.watchSyncEnabled && cfg.syncChats && cfg.appDataDir) {
+      const convDir = path.join(cfg.appDataDir, 'conversations');
+      if (fs.existsSync(convDir)) {
+        try {
+          this.watchHandle = fs.watch(convDir, (eventType, filename) => {
+            const name = String(filename || '');
+            if (!name || name.endsWith('.agysync-tmp') || name.endsWith('-shm')) return;
+            if (!name.endsWith('.db') && !name.endsWith('.db-wal') && !name.endsWith('.pb')) return;
+            if (this.running || (Date.now() - this.lastSyncFinishMs) < 4000) return;
+            this._scheduleWatchTrigger(convDir, debounceMs);
+          });
+          if (this.watchHandle.unref) this.watchHandle.unref();
+          this.log(`[Watch] Smart Watch Sync active on conversations/ (${Math.round(debounceMs / 1000)}s idle debounce)`);
+        } catch (e) {
+          this.log(`[WARN] Smart Watch Sync unavailable: ${e && e.message ? e.message : e}`);
+          this.watchHandle = null;
+        }
+      }
     }
+    this._rescheduleProjectWatchers(cfg, debounceMs);
+  }
+
+  _rescheduleProjectWatchers(cfg, debounceMs) {
+    if (!cfg || !cfg.watchProjectsEnabled || !cfg.syncFiles) return;
+    const { isIgnoredFile, mergeGitIgnorePatterns } = require('./path-rules');
+    const scanner = new LocalScanner(cfg, this.configStore.syncHome, this.configStore.tempDir);
+    const roots = scanner.resolveProjectRoots();
+    let watched = 0;
+    for (const proj of cfg.projectMappings || []) {
+      if (!proj || proj.enabled === false || !proj.githubRepo || !proj.githubRepo.trim()) continue;
+      const dir = roots.get(proj.name);
+      if (!dir || !fs.existsSync(dir)) continue;
+      const ignores = mergeGitIgnorePatterns(dir, cfg.ignorePatterns, proj.customIgnores);
+      try {
+        const handle = fs.watch(dir, { recursive: true }, (eventType, filename) => {
+          const rel = String(filename || '').replace(/\\/g, '/');
+          if (!rel || isIgnoredFile(rel, ignores)) return;
+          if (this.running || (Date.now() - this.lastSyncFinishMs) < 4000) return;
+          this.pendingWatchProjects.add(proj.name);
+          this._scheduleProjectWatchTrigger(debounceMs);
+        });
+        if (handle.unref) handle.unref();
+        this.projectWatchHandles.set(proj.name, handle);
+        watched++;
+      } catch {}
+    }
+    if (watched > 0) {
+      this.log(`[Watch] Project Watch-on-Idle active on ${watched} project folder(s) (${Math.round(debounceMs / 1000)}s idle debounce)`);
+    }
+  }
+
+  _scheduleProjectWatchTrigger(delayMs) {
+    if (this.projectWatchTimer) clearTimeout(this.projectWatchTimer);
+    this.projectWatchTimer = setTimeout(async () => {
+      this.projectWatchTimer = null;
+      if (this.running || this.pendingWatchProjects.size === 0) return;
+      const dirtyProjects = [...this.pendingWatchProjects];
+      this.pendingWatchProjects.clear();
+      for (const pName of dirtyProjects) {
+        if (this.running) break;
+        this.log(`[Watch] [${pName}] File edits settled — syncing project...`);
+        try {
+          const res = await this.runSync({ direction: 'bidirectional', dryRun: false, isAuto: true, interactive: false, project: pName });
+          if (res && res.ok) {
+            this.lanServer.broadcastChange('project', pName);
+          }
+        } catch {}
+      }
+    }, delayMs);
+    if (this.projectWatchTimer.unref) this.projectWatchTimer.unref();
   }
 
   _scheduleWatchTrigger(convDir, delayMs) {
@@ -290,7 +348,11 @@ class SyncEngine extends EventEmitter {
       }
       this.watchBusyRetries = 0;
       this.log('[Watch] Chat activity settled — syncing delta...');
-      this.runSync({ direction: 'bidirectional', dryRun: false, isAuto: true, interactive: false, chatsOnly: true }).catch(() => {});
+      this.runSync({ direction: 'bidirectional', dryRun: false, isAuto: true, interactive: false, chatsOnly: true })
+        .then(res => {
+          if (res && res.ok) this.lanServer.broadcastChange('chats', '');
+        })
+        .catch(() => {});
     }, delayMs);
     if (this.watchTimer.unref) this.watchTimer.unref();
   }
@@ -304,6 +366,15 @@ class SyncEngine extends EventEmitter {
       try { this.watchHandle.close(); } catch {}
       this.watchHandle = null;
     }
+    if (this.projectWatchTimer) {
+      clearTimeout(this.projectWatchTimer);
+      this.projectWatchTimer = null;
+    }
+    for (const handle of this.projectWatchHandles.values()) {
+      try { handle.close(); } catch {}
+    }
+    this.projectWatchHandles.clear();
+    this.pendingWatchProjects.clear();
     this.watchBusyRetries = 0;
   }
 
@@ -325,7 +396,11 @@ class SyncEngine extends EventEmitter {
       cfg.lanSyncSecret = crypto.randomBytes(16).toString('hex');
       this.configStore.saveConfig(cfg);
     }
-    return { ok: true, secret: cfg.lanSyncSecret, info: this.lanServer.getInfo() };
+    const info = this.lanServer.getInfo();
+    const pairCode = info.primaryUrl
+      ? `agysync://pair?u=${encodeURIComponent(info.primaryUrl)}&s=${encodeURIComponent(cfg.lanSyncSecret)}&n=${encodeURIComponent(cfg.deviceName || 'Laptop')}`
+      : '';
+    return { ok: true, secret: cfg.lanSyncSecret, pairCode, info };
   }
 
   listBackups() {
@@ -696,6 +771,9 @@ class SyncEngine extends EventEmitter {
       }
 
       const projectRoots = scanner.resolveProjectRoots();
+      const prefetchedHeads = targets.length > 1
+        ? await prefetchProjectHeads(cfg, targets, this.activeAbort ? this.activeAbort.signal : null)
+        : new Map();
       for (let i = 0; i < targets.length; i++) {
         if (this.activeAbort && this.activeAbort.signal.aborted) {
           throw new Error('Sync cancelled by user');
@@ -711,7 +789,7 @@ class SyncEngine extends EventEmitter {
         if (!state.projectStates[proj.name]) {
           state.projectStates[proj.name] = {
             lastSyncAt: 0, githubRepo: proj.githubRepo, githubBranch: proj.githubBranch || 'main',
-            lastCommitSha: '', lastSummary: '', lastError: '', baseEntries: {}
+            lastCommitSha: '', lastSummary: '', lastError: '', baseEntries: {}, statCache: {}
           };
         }
         const pRes = await syncSingleProjectRepo({
@@ -722,6 +800,9 @@ class SyncEngine extends EventEmitter {
           projectState: state.projectStates[proj.name],
           direction: projDirMode,
           dryRun,
+          abortSignal: this.activeAbort ? this.activeAbort.signal : null,
+          prefetchedHead: prefetchedHeads.get(proj.name) || null,
+          onCheckpoint: dryRun ? null : () => this.configStore.saveState(state),
           onProgress: (msg, cur, tot, fileInfo) => this._progress(msg, cur, tot, fileInfo || null),
           onLog: line => this.log(line)
         });
@@ -771,6 +852,9 @@ class SyncEngine extends EventEmitter {
         this.configStore.saveState(state);
       }
 
+      if (!dryRun && allOk && (aggPush > 0 || aggMerge > 0)) {
+        this.lanServer.broadcastChange(singleProjectOnly ? 'project' : 'chats', singleProjectOnly ? String(projectFilter).trim() : '');
+      }
       this.log((allOk ? '[OK] ' : '[WARN] ') + finalMsg);
       const result = {
         ok: allOk,
@@ -1280,7 +1364,21 @@ class SyncEngine extends EventEmitter {
       provider.setAbortSignal(this.activeAbort.signal);
     }
     this._progress(`Connecting to ${provider.id}...`, 0, 0);
-    const remoteManifest = await provider.fetchRemoteManifest();
+    const storeCacheKey = typeof provider.getStoreCacheKey === 'function' ? provider.getStoreCacheKey() : '';
+    const canUseCache = Boolean(
+      storeCacheKey && state.lastRemoteStoreKey === storeCacheKey
+      && state.lastRemoteHeadSha && state.lastRemoteManifest
+    );
+    const remoteManifest = canUseCache
+      ? await provider.fetchRemoteManifest(state.lastRemoteHeadSha, state.lastRemoteManifest)
+      : await provider.fetchRemoteManifest();
+    const saveRemoteCache = () => {
+      if (storeCacheKey && provider.lastHeadSha && provider.lastRemoteManifest) {
+        state.lastRemoteStoreKey = storeCacheKey;
+        state.lastRemoteHeadSha = provider.lastHeadSha;
+        state.lastRemoteManifest = provider.lastRemoteManifest;
+      }
+    };
 
     let registryChanged = false;
 
@@ -1347,6 +1445,7 @@ class SyncEngine extends EventEmitter {
           state.baseEntries[pk] = cloneEntry(prevBaseEntries[pk]);
         }
       }
+      saveRemoteCache();
       return { planJson, chatsChanged: false, registryChanged };
     }
 
@@ -1695,6 +1794,7 @@ class SyncEngine extends EventEmitter {
         state.baseEntries[pk] = cloneEntry(prevBaseEntries[pk]);
       }
     }
+    saveRemoteCache();
     return { planJson, chatsChanged, registryChanged };
   }
 

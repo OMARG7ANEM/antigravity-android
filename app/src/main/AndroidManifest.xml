@@ -128,6 +128,11 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <service
+            android:name="com.agy.sync.SyncJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <provider
             android:name="com.agy.util.AppFileProvider"
             android:authorities="${applicationId}.fileprovider"

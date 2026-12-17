@@ -51,7 +51,17 @@ function normalizeProjectSyncDirection(d) {
   return 'bidirectional';
 }
 
-function normalizeMapping(raw, existingTokens, existingDirections) {
+function normalizeCustomIgnores(raw) {
+  if (Array.isArray(raw)) {
+    return [...new Set(raw.map(s => String(s || '').trim()).filter(Boolean))];
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return [...new Set(raw.split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean))];
+  }
+  return [];
+}
+
+function normalizeMapping(raw, existingTokens, existingDirections, existingOverrides = null) {
   if (!raw || typeof raw !== 'object') return null;
   const name = sanitizeProjectName(raw.name);
   if (!name) return null;
@@ -73,6 +83,22 @@ function normalizeMapping(raw, existingTokens, existingDirections) {
     syncDirection = existingDirections.get(name);
   }
 
+  const prevOv = existingOverrides && existingOverrides.get(name);
+  let maxFileSizeMb = 0;
+  if (raw.maxFileSizeMb !== undefined && raw.maxFileSizeMb !== null && raw.maxFileSizeMb !== '') {
+    const n = Math.round(Number(raw.maxFileSizeMb));
+    if (Number.isFinite(n) && n > 0) maxFileSizeMb = Math.max(1, Math.min(200, n));
+  } else if (prevOv && prevOv.maxFileSizeMb > 0 && raw.maxFileSizeMb === undefined) {
+    maxFileSizeMb = prevOv.maxFileSizeMb;
+  }
+
+  let customIgnores = [];
+  if (raw.customIgnores !== undefined) {
+    customIgnores = normalizeCustomIgnores(raw.customIgnores);
+  } else if (prevOv && Array.isArray(prevOv.customIgnores)) {
+    customIgnores = [...prevOv.customIgnores];
+  }
+
   return {
     name,
     localPath,
@@ -81,7 +107,9 @@ function normalizeMapping(raw, existingTokens, existingDirections) {
     githubBranch: (typeof raw.githubBranch === 'string' && raw.githubBranch.trim()) ? raw.githubBranch.trim() : 'main',
     githubBasePath: cleanBasePath(raw.githubBasePath, ''),
     githubToken,
-    syncDirection
+    syncDirection,
+    maxFileSizeMb,
+    customIgnores
   };
 }
 
@@ -116,13 +144,16 @@ function createDefaultConfig() {
     autoSyncEnabled: false,
     autoSyncIntervalMinutes: 15,
     watchSyncEnabled: false,
+    watchProjectsEnabled: false,
     watchDebounceSeconds: 15,
+    wifiOnlyProjects: false,
 
     lanSyncEnabled: false,
     lanSyncPort: 45171,
     lanSyncSecret: '',
     lanPeerUrl: '',
     lanFallbackToCloud: true,
+    lanSyncProjects: true,
 
     githubRepo: '',
     githubBranch: 'main',
@@ -146,6 +177,15 @@ function effectiveTokenFor(cfg, project) {
     return project.githubToken.trim();
   }
   return (cfg && cfg.githubToken) ? cfg.githubToken.trim() : '';
+}
+
+function effectiveMaxFileSizeMb(cfg, project) {
+  const projLimit = project ? Math.round(Number(project.maxFileSizeMb || 0)) : 0;
+  if (Number.isFinite(projLimit) && projLimit > 0) {
+    return Math.max(1, Math.min(200, projLimit));
+  }
+  const globalLimit = Math.round(Number((cfg && cfg.maxFileSizeMb) || 25));
+  return Math.max(1, Math.min(200, Number.isFinite(globalLimit) ? globalLimit : 25));
 }
 
 function hasGlobalStoreConfigured(cfg) {
@@ -237,7 +277,8 @@ class ConfigStore {
       'syncChats', 'skipSystemLogs', 'skipLegacyPbChats', 'syncFiles', 'includeDefaultProjects',
       'syncProjectRegistry', 'autoDiscoverGitRepos',
       'propagateDeletes', 'propagateChatDeletes', 'autoSyncEnabled',
-      'watchSyncEnabled', 'lanSyncEnabled', 'lanFallbackToCloud'
+      'watchSyncEnabled', 'watchProjectsEnabled', 'wifiOnlyProjects',
+      'lanSyncEnabled', 'lanFallbackToCloud', 'lanSyncProjects'
     ];
     for (const k of boolFields) {
       if (typeof patch[k] === 'boolean') cfg[k] = patch[k];
@@ -315,13 +356,19 @@ class ConfigStore {
     if (Array.isArray(patch.projectMappings)) {
       const existingTokens = new Map();
       const existingDirections = new Map();
+      const existingOverrides = new Map();
       for (const prev of cfg.projectMappings || []) {
-        if (prev && prev.githubToken) existingTokens.set(prev.name, prev.githubToken);
-        if (prev && prev.syncDirection) existingDirections.set(prev.name, prev.syncDirection);
+        if (!prev) continue;
+        if (prev.githubToken) existingTokens.set(prev.name, prev.githubToken);
+        if (prev.syncDirection) existingDirections.set(prev.name, prev.syncDirection);
+        existingOverrides.set(prev.name, {
+          maxFileSizeMb: prev.maxFileSizeMb || 0,
+          customIgnores: Array.isArray(prev.customIgnores) ? prev.customIgnores : []
+        });
       }
       const seen = new Map();
       for (const raw of patch.projectMappings) {
-        const norm = normalizeMapping(raw, existingTokens, existingDirections);
+        const norm = normalizeMapping(raw, existingTokens, existingDirections, existingOverrides);
         if (norm) seen.set(norm.name, norm);
       }
       cfg.projectMappings = [...seen.values()];
@@ -362,6 +409,8 @@ class ConfigStore {
         githubBranch: m.githubBranch || 'main',
         githubBasePath: m.githubBasePath || '',
         syncDirection: normalizeProjectSyncDirection(m.syncDirection),
+        maxFileSizeMb: Number(m.maxFileSizeMb || 0),
+        customIgnores: Array.isArray(m.customIgnores) ? m.customIgnores : [],
         hasGithubToken: Boolean(m.githubToken),
         githubTokenMasked: maskSecret(m.githubToken)
       })),
@@ -374,12 +423,15 @@ class ConfigStore {
       autoSyncEnabled: cfg.autoSyncEnabled,
       autoSyncIntervalMinutes: cfg.autoSyncIntervalMinutes,
       watchSyncEnabled: Boolean(cfg.watchSyncEnabled),
+      watchProjectsEnabled: Boolean(cfg.watchProjectsEnabled),
       watchDebounceSeconds: cfg.watchDebounceSeconds || 15,
+      wifiOnlyProjects: Boolean(cfg.wifiOnlyProjects),
 
       lanSyncEnabled: Boolean(cfg.lanSyncEnabled),
       lanSyncPort: cfg.lanSyncPort || 45171,
       lanPeerUrl: cfg.lanPeerUrl || '',
       lanFallbackToCloud: cfg.lanFallbackToCloud !== false,
+      lanSyncProjects: cfg.lanSyncProjects !== false,
       hasLanSyncSecret: Boolean(cfg.lanSyncSecret),
       lanSyncSecretMasked: maskSecret(cfg.lanSyncSecret),
 
@@ -401,7 +453,17 @@ class ConfigStore {
   }
 
   loadState() {
-    const empty = { lastSyncAt: 0, lastProvider: '', lastSummary: '', lastError: '', baseEntries: {}, projectStates: {} };
+    const empty = {
+      lastSyncAt: 0,
+      lastProvider: '',
+      lastSummary: '',
+      lastError: '',
+      lastRemoteHeadSha: '',
+      lastRemoteStoreKey: '',
+      lastRemoteManifest: null,
+      baseEntries: {},
+      projectStates: {}
+    };
     if (!fs.existsSync(this.stateFile)) return empty;
     try {
       const parsed = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
@@ -433,5 +495,6 @@ module.exports = {
   defaultProjectsDir,
   maskSecret,
   effectiveTokenFor,
+  effectiveMaxFileSizeMb,
   hasGlobalStoreConfigured
 };

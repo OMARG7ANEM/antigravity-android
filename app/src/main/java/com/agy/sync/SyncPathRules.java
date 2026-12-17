@@ -135,32 +135,64 @@ public final class SyncPathRules {
         return true;
     }
 
+    private static boolean matchesIgnorePattern(String pat, String normalized, String[] segments, String fileName) {
+        if (pat == null || pat.isEmpty()) return false;
+        if (pat.startsWith("**/")) {
+            String sub = pat.substring(3);
+            if (!sub.isEmpty() && matchesIgnorePattern(sub, normalized, segments, fileName)) return true;
+        }
+        if (pat.contains("/")) {
+            if (globMatch(pat, normalized)) return true;
+            StringBuilder prefix = new StringBuilder();
+            for (int i = 0; i < segments.length - 1; i++) {
+                if (i > 0) prefix.append('/');
+                prefix.append(segments[i]);
+                if (globMatch(pat, prefix.toString())) return true;
+            }
+            return false;
+        }
+        if (globMatch(pat, fileName)) return true;
+        for (String seg : segments) {
+            if (globMatch(pat, seg)) return true;
+        }
+        return false;
+    }
+
     public static boolean isIgnoredFile(String relPath, List<String> patterns) {
         if (relPath == null || relPath.isEmpty()) return true;
         String normalized = relPath.replace('\\', '/');
+        while (normalized.startsWith("/")) normalized = normalized.substring(1);
+        while (normalized.endsWith("/")) normalized = normalized.substring(0, normalized.length() - 1);
+        if (normalized.isEmpty()) return true;
         String[] segments = normalized.split("/");
         String fileName = segments[segments.length - 1];
 
-        // Never sync sync metadata or temp/trash artifacts
+        // Never sync sync metadata, git internals, or temp/trash artifacts (cannot be un-ignored)
         if (".sync-trash".equals(segments[0]) || ".agysync-tmp".equals(fileName)) return true;
+        for (String seg : segments) {
+            if (".git".equals(seg)) return true;
+        }
 
         if (patterns == null) return false;
+        boolean ignored = false;
         for (String rawPattern : patterns) {
             if (rawPattern == null) continue;
             String pat = rawPattern.trim().replace('\\', '/');
             if (pat.isEmpty() || pat.startsWith("#")) continue;
+            boolean isNeg = false;
+            if (pat.startsWith("!")) {
+                isNeg = true;
+                pat = pat.substring(1).trim();
+            }
+            if (pat.startsWith("/")) pat = pat.substring(1);
             if (pat.endsWith("/")) pat = pat.substring(0, pat.length() - 1);
+            if (pat.isEmpty()) continue;
 
-            if (pat.contains("/")) {
-                if (globMatch(pat, normalized)) return true;
-            } else {
-                if (globMatch(pat, fileName)) return true;
-                for (String seg : segments) {
-                    if (globMatch(pat, seg)) return true;
-                }
+            if (matchesIgnorePattern(pat, normalized, segments, fileName)) {
+                ignored = !isNeg;
             }
         }
-        return false;
+        return ignored;
     }
 
     public static String sanitizeProjectName(String raw) {
@@ -206,28 +238,85 @@ public final class SyncPathRules {
         return pi == pattern.length();
     }
 
-    /** Merges a project's .gitignore rules with base ignore patterns for safe repo sync. */
-    public static List<String> mergeGitIgnorePatterns(File projectRoot, List<String> basePatterns) {
+    /** Parses .gitignore text preserving !negation rules and optional nested directory prefix. */
+    public static List<String> parseGitIgnoreText(String text, List<String> basePatterns, String subdirPrefix) {
         List<String> merged = new ArrayList<>();
         if (basePatterns != null) merged.addAll(basePatterns);
-        if (projectRoot == null) return merged;
-        File gitIgnore = new File(projectRoot, ".gitignore");
-        if (!gitIgnore.isFile()) return merged;
-        try (BufferedReader br = new BufferedReader(
-                new InputStreamReader(new FileInputStream(gitIgnore), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                String trimmed = line.trim();
-                if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("!")) {
-                    continue;
-                }
-                if (trimmed.startsWith("/")) trimmed = trimmed.substring(1);
-                if (trimmed.endsWith("/")) trimmed = trimmed.substring(0, trimmed.length() - 1);
-                if (!trimmed.isEmpty()) merged.add(trimmed);
+        if (text == null || text.isEmpty()) return merged;
+        String cleanPrefix = subdirPrefix != null ? subdirPrefix.trim().replace('\\', '/') : "";
+        while (cleanPrefix.startsWith("/")) cleanPrefix = cleanPrefix.substring(1);
+        while (cleanPrefix.endsWith("/")) cleanPrefix = cleanPrefix.substring(0, cleanPrefix.length() - 1);
+
+        for (String line : text.split("\\r?\\n")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
+            boolean isNeg = false;
+            if (trimmed.startsWith("!")) {
+                isNeg = true;
+                trimmed = trimmed.substring(1).trim();
             }
-        } catch (Exception ignored) {
+            if (trimmed.startsWith("/")) trimmed = trimmed.substring(1);
+            if (trimmed.endsWith("/")) trimmed = trimmed.substring(0, trimmed.length() - 1);
+            if (trimmed.isEmpty()) continue;
+            if (!cleanPrefix.isEmpty()) {
+                trimmed = cleanPrefix + "/" + trimmed;
+            }
+            merged.add(isNeg ? ("!" + trimmed) : trimmed);
         }
         return merged;
+    }
+
+    /** Merges root + nested .gitignore rules with base ignore patterns for safe repo sync. */
+    public static List<String> mergeGitIgnorePatterns(File projectRoot, List<String> basePatterns) {
+        return mergeGitIgnorePatterns(projectRoot, basePatterns, null);
+    }
+
+    public static List<String> mergeGitIgnorePatterns(File projectRoot, List<String> basePatterns,
+                                                      List<String> extraProjectPatterns) {
+        List<String> merged = new ArrayList<>();
+        if (basePatterns != null) merged.addAll(basePatterns);
+        if (projectRoot != null && projectRoot.isDirectory()) {
+            walkGitIgnores(projectRoot, "", 0, merged);
+        }
+        if (extraProjectPatterns != null) {
+            for (String raw : extraProjectPatterns) {
+                if (raw != null && !raw.trim().isEmpty()) {
+                    merged.add(raw.trim());
+                }
+            }
+        }
+        return merged;
+    }
+
+    private static void walkGitIgnores(File dir, String relDir, int depth, List<String> merged) {
+        if (depth > 5) return;
+        File gitIgnore = new File(dir, ".gitignore");
+        if (gitIgnore.isFile()) {
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(new FileInputStream(gitIgnore), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line).append('\n');
+                }
+                List<String> parsed = parseGitIgnoreText(sb.toString(), null, relDir);
+                merged.addAll(parsed);
+            } catch (Exception ignored) {
+            }
+        }
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (!child.isDirectory()) continue;
+            String n = child.getName();
+            if (".git".equals(n) || "node_modules".equals(n) || "build".equals(n)
+                    || "dist".equals(n) || ".gradle".equals(n) || ".sync-trash".equals(n)) {
+                continue;
+            }
+            String subRel = relDir.isEmpty() ? n : (relDir + "/" + n);
+            if (isIgnoredFile(subRel, merged)) continue;
+            walkGitIgnores(child, subRel, depth + 1, merged);
+        }
     }
 
     private static final Pattern VIEW_TIME_PATTERN = Pattern.compile("last_user_view_time\\s*:\\s*\\{[^}]*\\}");
@@ -305,7 +394,7 @@ public final class SyncPathRules {
     }
 
     public static boolean isLikelyTextBytes(byte[] buf) {
-        if (buf == null || buf.length == 0 || buf.length > 5 * 1024 * 1024) return false;
+        if (buf == null || buf.length == 0 || buf.length > 15 * 1024 * 1024) return false;
         int limit = Math.min(buf.length, 8192);
         for (int i = 0; i < limit; i++) {
             if (buf[i] == 0) return false;

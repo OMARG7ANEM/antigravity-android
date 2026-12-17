@@ -12,7 +12,7 @@ namespace AntigravitySyncSetup
 {
     public class SetupForm : Form
     {
-        private const string AppVersion = "1.1.0";
+        private const string AppVersion = "2.6.0";
         private const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\AntigravitySync";
 
         private TextBox _pathBox;
@@ -35,6 +35,7 @@ namespace AntigravitySyncSetup
             BackColor = Color.FromArgb(14, 19, 32);
             ForeColor = Color.FromArgb(241, 245, 249);
             Font = new Font("Segoe UI", 9.5f);
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             Label title = new Label();
             title.Text = "⇄  Antigravity Sync Installer";
@@ -169,6 +170,7 @@ namespace AntigravitySyncSetup
                     }
 
                     RegisterUninstaller(targetDir, exePath, icoPath, uninstPath);
+                    ClearStaleBrowserFaviconCache();
                     SetStatus("Installation complete!", 100);
 
                     Invoke((Action)delegate
@@ -283,6 +285,22 @@ namespace AntigravitySyncSetup
                     }
                 }
             }
+        }
+
+        private static void ClearStaleBrowserFaviconCache()
+        {
+            try
+            {
+                string profDefault = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "AntigravitySync", "AppProfile", "Default");
+                foreach (string name in new string[] { "Favicons", "Favicons-journal" })
+                {
+                    string f = Path.Combine(profDefault, name);
+                    if (File.Exists(f)) { try { File.Delete(f); } catch { } }
+                }
+            }
+            catch { }
         }
 
         private static void CreateShortcut(string shortcutPath, string targetExe, string workDir, string iconPath, string desc)

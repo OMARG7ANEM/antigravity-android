@@ -2438,6 +2438,492 @@ async function run() {
     }
   });
 
+  await test('Dedicated project repo: symmetric maxFileSizeMb filter, protected oversized local files, and abortSignal cancellation', async () => {
+    const { syncSingleProjectRepo } = require('../lib/providers/github-project');
+    const { LocalScanner } = require('../lib/scanner');
+    const origFetch = global.fetch;
+    const root = mkTempDir('agy-bigfile-');
+    try {
+      const projDir = path.join(root, 'antigravity-apk');
+      const appDir = path.join(root, 'app');
+      const syncHome = path.join(root, 'sync-home');
+      fs.mkdirSync(path.join(projDir, 'env', 'bootstrap'), { recursive: true });
+      fs.mkdirSync(appDir, { recursive: true });
+
+      const readmeBuf = Buffer.from('# Antigravity\n', 'utf8');
+      const readmeSha = gitBlobSha1(readmeBuf);
+      // 1.5 MB local file (exceeds maxFileSizeMb = 1)
+      const localBigBuf = Buffer.alloc(Math.round(1.5 * 1024 * 1024), 0x41);
+      fs.writeFileSync(path.join(projDir, 'README.md'), readmeBuf);
+      fs.writeFileSync(path.join(projDir, 'env', 'bootstrap', 'bootstrap-aarch64.zip'), localBigBuf);
+      // 1.2 MB local file whose remote counterpart is 0.9 MB (under limit) -> protectedLocalKeys must shield it!
+      const localEdgeBuf = Buffer.alloc(Math.round(1.2 * 1024 * 1024), 0x42);
+      fs.writeFileSync(path.join(projDir, 'edge-big.bin'), localEdgeBuf);
+
+      const fetchedBlobShas = [];
+      const treeEntries = [
+        { path: 'README.md', type: 'blob', mode: '100644', sha: readmeSha, size: readmeBuf.length },
+        { path: 'env/bootstrap/bootstrap-aarch64.zip', type: 'blob', mode: '100644', sha: 'big-remote-sha-1', size: 58 * 1024 * 1024 },
+        { path: 'tools/android.jar', type: 'blob', mode: '100644', sha: 'big-remote-sha-2', size: 26 * 1024 * 1024 },
+        { path: 'edge-big.bin', type: 'blob', mode: '100644', sha: 'edge-remote-sha', size: 900 * 1024 }
+      ];
+
+      const jsonResp = (status, body) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        headers: { get: () => 'application/json' },
+        async text() { return JSON.stringify(body); }
+      });
+
+      global.fetch = async (url, opts = {}) => {
+        if (opts.signal && opts.signal.aborted) {
+          throw new Error('Sync cancelled by user');
+        }
+        const suffix = String(url).replace(/^https:\/\/api\.github\.com\/repos\/[^/]+\/[^/]+/, '');
+        if (suffix === '/git/ref/heads/main') return jsonResp(200, { object: { sha: 'commit-1' } });
+        if (suffix === '/git/commits/commit-1') {
+          return jsonResp(200, { tree: { sha: 'tree-1' }, committer: { date: '2026-12-17T00:00:00Z' } });
+        }
+        if (suffix.startsWith('/git/trees/tree-1')) return jsonResp(200, { tree: treeEntries });
+        if (suffix.startsWith('/git/blobs/')) {
+          const sha = suffix.slice('/git/blobs/'.length);
+          fetchedBlobShas.push(sha);
+          return jsonResp(200, { content: Buffer.from('should-not-pull').toString('base64'), encoding: 'base64' });
+        }
+        return jsonResp(404, { message: 'Not found: ' + suffix });
+      };
+
+      const cfg = {
+        deviceId: 'pc-test',
+        deviceName: 'Test PC',
+        githubToken: 'ghp_test',
+        appDataDir: appDir,
+        defaultProjectsDir: root,
+        maxFileSizeMb: 1,
+        ignorePatterns: [],
+        conflictPolicy: 'newest',
+        propagateDeletes: true,
+        projectMappings: [{ name: 'antigravity apk', localPath: projDir, githubRepo: 'omar/antigravity-android', githubBranch: 'main' }]
+      };
+      const scanner = new LocalScanner(cfg, syncHome, path.join(root, 'tmp'));
+      const projectState = { lastSyncAt: 0, githubRepo: 'omar/antigravity-android', githubBranch: 'main', lastCommitSha: '', baseEntries: {} };
+      const logs = [];
+
+      const res = await syncSingleProjectRepo({
+        cfg,
+        project: cfg.projectMappings[0],
+        projectDir: projDir,
+        scanner,
+        projectState,
+        direction: 'bidirectional',
+        dryRun: false,
+        onLog: line => logs.push(line)
+      });
+
+      assert.equal(res.ok, true, res.error || res.message);
+      assert.equal(res.plan.pullCount, 0, 'Must NOT pull remote blobs > maxFileSizeMb or overwrite protected local oversized files');
+      assert.equal(res.plan.pushCount, 0);
+      assert.equal(res.plan.deleteLocalCount, 0);
+      assert.equal(res.plan.deleteRemoteCount, 0);
+      assert.equal(fetchedBlobShas.length, 0, 'Zero blob fetches should occur when only oversized files differ');
+      assert.ok(logs.some(l => l.includes('Skipped 2 file(s) larger than 1 MB')), 'Expected clear skip log for oversized remote files');
+      assert.equal(fs.statSync(path.join(projDir, 'edge-big.bin')).size, localEdgeBuf.length, 'Protected local file must stay untouched');
+
+      // Second sync must hit instant fast-path ("Up to date") without fetching tree again!
+      let treeHits = 0;
+      const prevFetch = global.fetch;
+      global.fetch = async (url, opts) => {
+        if (String(url).includes('/git/trees/')) treeHits++;
+        return prevFetch(url, opts);
+      };
+      const res2 = await syncSingleProjectRepo({
+        cfg,
+        project: cfg.projectMappings[0],
+        projectDir: projDir,
+        scanner,
+        projectState,
+        direction: 'bidirectional',
+        dryRun: false
+      });
+      assert.equal(res2.ok, true);
+      assert.equal(treeHits, 0, 'Second sync must hit commit fast-path with zero tree fetches');
+
+      // AbortSignal cancellation must immediately abort syncSingleProjectRepo!
+      const ctrl = new AbortController();
+      ctrl.abort();
+      let cancelled = false;
+      try {
+        await syncSingleProjectRepo({
+          cfg,
+          project: cfg.projectMappings[0],
+          projectDir: projDir,
+          scanner,
+          projectState,
+          abortSignal: ctrl.signal
+        });
+      } catch (e) {
+        cancelled = /cancelled/i.test(e.message);
+      }
+      assert.equal(cancelled, true, 'Aborted signal must immediately throw cancellation error');
+    } finally {
+      global.fetch = origFetch;
+      try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  await test('Smart .gitignore (!negation, nested .gitignore, dir prefixes, .git shield, 15 MB text cap & per-project overrides)', () => {
+    const { effectiveMaxFileSizeMb } = require('../lib/config');
+    const root = mkTempDir('agy-gitignore-');
+    try {
+      fs.mkdirSync(path.join(root, 'modules', 'core', 'pristine'), { recursive: true });
+      fs.mkdirSync(path.join(root, 'sub', 'tmp'), { recursive: true });
+      fs.mkdirSync(path.join(root, 'other'), { recursive: true });
+      fs.writeFileSync(path.join(root, '.gitignore'), [
+        '# Root ignore rules',
+        '*.tar.gz',
+        '!modules/core/pristine/language_server.tar.gz',
+        'env/dist/',
+        '!.git/config'
+      ].join('\n'), 'utf8');
+      fs.writeFileSync(path.join(root, 'sub', '.gitignore'), [
+        '*.cache',
+        '!keep.cache',
+        'tmp/'
+      ].join('\n'), 'utf8');
+
+      const merged = pathRules.mergeGitIgnorePatterns(root, ['*.log'], ['*.customtmp']);
+      assert.equal(pathRules.isIgnoredFile('build.tar.gz', merged), true);
+      assert.equal(pathRules.isIgnoredFile('modules/core/pristine/language_server.tar.gz', merged), false, '!negation must un-ignore matching file');
+      assert.equal(pathRules.isIgnoredFile('env/dist/a/b.js', merged), true, 'Directory prefix rule must match nested files');
+      assert.equal(pathRules.isIgnoredFile('.git/config', merged), true, 'Hard-protected .git must never be un-ignored');
+      assert.equal(pathRules.isIgnoredFile('sub/foo.cache', merged), true, 'Nested .gitignore must match inside sub/');
+      assert.equal(pathRules.isIgnoredFile('sub/keep.cache', merged), false, 'Nested !negation must un-ignore inside sub/');
+      assert.equal(pathRules.isIgnoredFile('sub/tmp/x.txt', merged), true, 'Nested dir rule must match inside sub/tmp/');
+      assert.equal(pathRules.isIgnoredFile('other/foo.cache', merged), false, 'Nested .gitignore must not leak outside sub/');
+      assert.equal(pathRules.isIgnoredFile('notes.customtmp', merged), true, 'Per-project customIgnores must apply');
+
+      // Per-project maxFileSizeMb override
+      assert.equal(effectiveMaxFileSizeMb({ maxFileSizeMb: 25 }, { maxFileSizeMb: 0 }), 25);
+      assert.equal(effectiveMaxFileSizeMb({ maxFileSizeMb: 25 }, { maxFileSizeMb: 80 }), 80);
+
+      // Text detection must handle large JS bundles (e.g. 8 MB UTF-8 text < 15 MB cap)
+      const bigJs = Buffer.from('const x = 1;\r\n'.repeat(600000), 'utf8'); // ~8.4 MB
+      assert.equal(pathRules.isLikelyTextBytes(bigJs), true, '8.4 MB UTF-8 JS bundle must be recognized as text for CRLF/LF alignment');
+    } finally {
+      try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  await test('GitHubProvider Commit-SHA Fast-Path (1 API call when unchanged + lazy tree load on demand)', async () => {
+    const origFetch = global.fetch;
+    const calls = [];
+    const manifestObj = {
+      schemaVersion: 1,
+      updatedAt: 1700000000000,
+      entries: {
+        'chats/conversations/c1.pb': { key: 'chats/conversations/c1.pb', sha256: 'abc', size: 5, mtimeMs: 100, deleted: false }
+      }
+    };
+    const jsonResp = (status, body) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: () => 'application/json' },
+      async text() { return JSON.stringify(body); }
+    });
+
+    global.fetch = async (url) => {
+      calls.push(String(url));
+      if (String(url).includes('/git/ref/heads/main')) return jsonResp(200, { object: { sha: 'head-sha-99' } });
+      if (String(url).includes('/git/commits/head-sha-99')) return jsonResp(200, { tree: { sha: 'tree-sha-99' } });
+      if (String(url).includes('/git/trees/tree-sha-99')) {
+        return jsonResp(200, {
+          tree: [
+            { path: 'antigravity-sync/sync-manifest.json', type: 'blob', sha: 'blob-mf' },
+            { path: 'antigravity-sync/payload/chats/conversations/c1.pb', type: 'blob', sha: 'blob-c1' }
+          ]
+        });
+      }
+      if (String(url).includes('/git/blobs/blob-mf')) {
+        return jsonResp(200, { content: Buffer.from(JSON.stringify(manifestObj), 'utf8').toString('base64'), encoding: 'base64' });
+      }
+      if (String(url).includes('/git/blobs/blob-c1')) {
+        return jsonResp(200, { content: Buffer.from('hello', 'utf8').toString('base64'), encoding: 'base64' });
+      }
+      throw new Error('Unexpected URL: ' + url);
+    };
+
+    try {
+      const gh = new GitHubProvider({
+        githubRepo: 'alice/fast-store',
+        githubBranch: 'main',
+        githubBasePath: 'antigravity-sync',
+        githubToken: 'ghp_fastpath123'
+      });
+
+      // Cold fetch: loads ref + commit + tree + manifest blob (4 calls)
+      const mf1 = await gh.fetchRemoteManifest();
+      assert.equal(gh.lastHeadSha, 'head-sha-99');
+      assert.equal(gh.usedFastPath, false);
+      assert.equal(Object.keys(mf1.entries).length, 1);
+
+      // Warm fast-path fetch: same cached HEAD SHA -> ONLY 1 ref call!
+      calls.length = 0;
+      const gh2 = new GitHubProvider({
+        githubRepo: 'alice/fast-store',
+        githubBranch: 'main',
+        githubBasePath: 'antigravity-sync',
+        githubToken: 'ghp_fastpath123'
+      });
+      const mf2 = await gh2.fetchRemoteManifest('head-sha-99', mf1);
+      assert.equal(gh2.usedFastPath, true);
+      assert.equal(gh2.treeLoaded, false);
+      assert.equal(calls.length, 1, 'Commit-SHA fast-path must make exactly 1 API call');
+      assert.ok(calls[0].includes('/git/ref/heads/main'));
+      assert.equal(Object.keys(mf2.entries).length, 1);
+
+      // Lazy download triggers tree load on demand and returns exact blob bytes
+      const c1Buf = await gh2.downloadFile('chats/conversations/c1.pb', mf2.entries['chats/conversations/c1.pb']);
+      assert.equal(gh2.treeLoaded, true);
+      assert.equal(c1Buf.toString('utf8'), 'hello');
+    } finally {
+      global.fetch = origFetch;
+    }
+  });
+
+  await test('Project sync: parallel head prefetch, batched checkpoint commits, blob SHA dedup & persistent statCache', async () => {
+    const { syncSingleProjectRepo, prefetchProjectHeads } = require('../lib/providers/github-project');
+    const { LocalScanner } = require('../lib/scanner');
+    const origFetch = global.fetch;
+    const root = mkTempDir('agy-batch-');
+
+    const blobs = new Map();
+    const trees = new Map();
+    const commits = new Map();
+    let headSha = 'commit-base';
+    let commitPosts = 0;
+    let blobPosts = 0;
+    let seq = 1;
+
+    // Seed remote repo with 1 existing file whose content will be copied locally under a new path (tests blob dedup!)
+    const sharedBuf = Buffer.from('identical-shared-content-for-dedup\n', 'utf8');
+    const sharedSha = gitBlobSha1(sharedBuf);
+    blobs.set(sharedSha, sharedBuf.toString('base64'));
+    trees.set('tree-base', [{ path: 'existing.txt', type: 'blob', mode: '100644', sha: sharedSha, size: sharedBuf.length }]);
+    commits.set(headSha, { tree: { sha: 'tree-base' }, committer: { date: '2026-12-17T00:00:00Z' } });
+
+    const jsonResp = (status, body) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: () => 'application/json' },
+      async text() { return JSON.stringify(body); }
+    });
+
+    global.fetch = async (url, opts = {}) => {
+      const method = (opts.method || 'GET').toUpperCase();
+      const body = opts.body ? JSON.parse(opts.body) : null;
+      const u = String(url);
+      if (u.includes('/repos/omar/repo-two/git/ref/heads/main')) return jsonResp(200, { object: { sha: 'head-repo-two' } });
+      const suffix = u.replace(/^https:\/\/api\.github\.com\/repos\/[^/]+\/[^/]+/, '');
+      if (suffix === '/git/ref/heads/main' && method === 'GET') return jsonResp(200, { object: { sha: headSha } });
+      if (suffix.startsWith('/git/commits/') && method === 'GET') return jsonResp(200, commits.get(suffix.slice('/git/commits/'.length)));
+      if (suffix.startsWith('/git/trees/') && method === 'GET') return jsonResp(200, { tree: trees.get(suffix.slice('/git/trees/'.length).split('?')[0]) || [] });
+      if (suffix === '/git/blobs' && method === 'POST') {
+        blobPosts++;
+        const raw = Buffer.from(body.content, 'base64');
+        const sha = gitBlobSha1(raw);
+        blobs.set(sha, body.content);
+        return jsonResp(201, { sha });
+      }
+      if (suffix === '/git/trees' && method === 'POST') {
+        const items = new Map((trees.get(body.base_tree) || []).map(x => [x.path, x]));
+        for (const it of body.tree) {
+          if (it.sha === null) items.delete(it.path);
+          else items.set(it.path, { ...it, size: 16 });
+        }
+        const tSha = 'tree-' + (seq++);
+        trees.set(tSha, [...items.values()]);
+        return jsonResp(201, { sha: tSha });
+      }
+      if (suffix === '/git/commits' && method === 'POST') {
+        commitPosts++;
+        const cSha = 'commit-' + (seq++);
+        commits.set(cSha, { tree: { sha: body.tree }, message: body.message, committer: { date: new Date().toISOString() } });
+        return jsonResp(201, { sha: cSha });
+      }
+      if (suffix === '/git/refs/heads/main' && method === 'PATCH') {
+        headSha = body.sha;
+        return jsonResp(200, { object: { sha: headSha } });
+      }
+      throw new Error(`Unexpected batch mock call: ${method} ${u}`);
+    };
+
+    try {
+      const projDir = path.join(root, 'batched-proj');
+      const appDir = path.join(root, 'app');
+      fs.mkdirSync(projDir, { recursive: true });
+      fs.mkdirSync(appDir, { recursive: true });
+
+      // Keep existing.txt + add 23 new files (22 unique + 1 identical copy of existing.txt for blob dedup) -> 23 pushes -> 2 batches (20 + 3)!
+      fs.writeFileSync(path.join(projDir, 'existing.txt'), sharedBuf);
+      fs.writeFileSync(path.join(projDir, 'dedup-copy.txt'), sharedBuf);
+      for (let i = 1; i <= 22; i++) {
+        fs.writeFileSync(path.join(projDir, `file-${String(i).padStart(2, '0')}.txt`), `unique-file-${i}\n`, 'utf8');
+      }
+
+      const cfg = {
+        deviceId: 'pc-batch',
+        deviceName: 'Batch PC',
+        githubToken: 'ghp_batch123',
+        appDataDir: appDir,
+        defaultProjectsDir: root,
+        maxFileSizeMb: 25,
+        ignorePatterns: [],
+        conflictPolicy: 'newest',
+        propagateDeletes: true,
+        projectMappings: [
+          { name: 'batched', localPath: projDir, githubRepo: 'omar/repo-one', githubBranch: 'main' },
+          { name: 'second', localPath: projDir, githubRepo: 'omar/repo-two', githubBranch: 'main' }
+        ]
+      };
+
+      // 1. Parallel head prefetch fetches both repos concurrently
+      const prefetched = await prefetchProjectHeads(cfg, cfg.projectMappings);
+      assert.equal(prefetched.get('batched').headSha, 'commit-base');
+      assert.equal(prefetched.get('second').headSha, 'head-repo-two');
+
+      // 2. Sync with batched commits + checkpoints + blob dedup
+      const scanner = new LocalScanner(cfg, path.join(root, 'sync'), path.join(root, 'tmp'));
+      const projectState = { lastSyncAt: 0, githubRepo: 'omar/repo-one', githubBranch: 'main', lastCommitSha: '', baseEntries: {}, statCache: {} };
+      let checkpoints = 0;
+
+      const res = await syncSingleProjectRepo({
+        cfg,
+        project: cfg.projectMappings[0],
+        projectDir: projDir,
+        scanner,
+        projectState,
+        prefetchedHeadSha: prefetched.get('batched').headSha,
+        onCheckpoint: () => { checkpoints++; }
+      });
+
+      assert.equal(res.ok, true, res.error || res.message);
+      assert.equal(res.plan.pushCount, 23);
+      assert.equal(commitPosts, 2, '23 files must split into 2 resumable commit batches (20 + 3)');
+      assert.equal(checkpoints, 2, 'onCheckpoint must fire after each committed batch');
+      assert.equal(blobPosts, 22, 'dedup-copy.txt shares SHA with existing.txt so only 22 blob POSTs should happen');
+      assert.ok(projectState.statCache && Object.keys(projectState.statCache).length >= 24, 'statCache must be populated');
+    } finally {
+      global.fetch = origFetch;
+      try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  await test('LAN Project File Sync endpoints, 1-tap pairCode, UDP broadcastChange & Web UI icons', async () => {
+    const zlib = require('node:zlib');
+    const root = mkTempDir('agy-lan-proj-');
+    let engine = null;
+    let webSrv = null;
+    try {
+      const appDir = path.join(root, 'app');
+      const projDir = path.join(root, 'demo-proj');
+      fs.mkdirSync(path.join(appDir, 'conversations'), { recursive: true });
+      fs.mkdirSync(path.join(projDir, 'src'), { recursive: true });
+      const bigText = 'export const msg = "LAN fast sync line";\n'.repeat(1500); // ~60 KB -> gzip-eligible
+      fs.writeFileSync(path.join(projDir, 'src', 'index.js'), bigText, 'utf8');
+
+      engine = new SyncEngine(path.join(root, 'sync'));
+      engine.updateConfig({
+        deviceName: 'LAN Laptop',
+        appDataDir: appDir,
+        defaultProjectsDir: root,
+        lanSyncEnabled: true,
+        lanSyncPort: 45297,
+        lanSyncProjects: true,
+        regenerateLanSecret: true,
+        projectMappings: [{ name: 'demo-proj', localPath: projDir, enabled: true, githubRepo: 'omar/demo-proj', githubBranch: 'main' }]
+      });
+      await engine.syncLanServer();
+
+      const revealed = engine.revealLanSecret();
+      assert.ok(revealed.pairCode && revealed.pairCode.startsWith('agysync://pair?'), 'Must expose 1-tap agysync://pair? code');
+      assert.ok(revealed.pairCode.includes('s=') && revealed.pairCode.includes('u='));
+
+      const lanBase = `http://127.0.0.1:${engine.getLanInfo().port}`;
+      const auth = { 'X-Agy-Lan-Token': revealed.secret };
+
+      // 1. /lan/ping advertises supportsProjectSync: true
+      const pingJson = await (await fetch(`${lanBase}/lan/ping`, { headers: auth })).json();
+      assert.equal(pingJson.ok, true);
+      assert.equal(pingJson.supportsProjectSync, true);
+
+      // 2. /lan/projects lists demo-proj
+      const projsJson = await (await fetch(`${lanBase}/lan/projects`, { headers: auth })).json();
+      assert.equal(projsJson.ok, true);
+      assert.ok(projsJson.projects.some(p => p.name === 'demo-proj' && p.hasLocalDir));
+
+      // 3. /lan/project/manifest returns Git SHA-1 entries
+      const mfJson = await (await fetch(`${lanBase}/lan/project/manifest?name=demo-proj`, { headers: auth })).json();
+      assert.equal(mfJson.ok, true);
+      assert.ok(mfJson.entries['files/demo-proj/src/index.js']);
+      assert.equal(mfJson.entries['files/demo-proj/src/index.js'].sha256, gitBlobSha1(Buffer.from(bigText, 'utf8')));
+
+      // 4. /lan/project/download returns exact file content
+      const dlResp = await fetch(`${lanBase}/lan/project/download`, {
+        method: 'POST',
+        headers: { ...auth, 'Content-Type': 'application/json', 'Accept-Encoding': 'gzip' },
+        body: JSON.stringify({ project: 'demo-proj', key: 'files/demo-proj/src/index.js' })
+      });
+      assert.equal(dlResp.status, 200);
+      assert.equal(await dlResp.text(), bigText);
+
+      // 5. /lan/project/upload receives gzipped file from Android onto PC
+      const androidFile = Buffer.from('console.log("from android lan");\n', 'utf8');
+      const upResp = await fetch(`${lanBase}/lan/project/upload`, {
+        method: 'POST',
+        headers: {
+          ...auth,
+          'X-Agy-Project': encodeURIComponent('demo-proj'),
+          'X-Agy-Key': encodeURIComponent('files/demo-proj/src/mobile.js'),
+          'X-Agy-Encoding': 'gzip',
+          'X-Agy-Device-Name': 'Android Tablet'
+        },
+        body: zlib.gzipSync(androidFile)
+      });
+      assert.equal(upResp.status, 200);
+      assert.equal(fs.readFileSync(path.join(projDir, 'src', 'mobile.js'), 'utf8'), androidFile.toString('utf8'));
+
+      // 6. /lan/project/delete moves file safely to .sync-trash
+      const delResp = await fetch(`${lanBase}/lan/project/delete`, {
+        method: 'POST',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project: 'demo-proj', key: 'files/demo-proj/src/mobile.js', deviceName: 'Android Tablet' })
+      });
+      assert.equal(delResp.status, 200);
+      assert.equal(fs.existsSync(path.join(projDir, 'src', 'mobile.js')), false);
+
+      // 7. UDP broadcastChange does not throw
+      engine.lanServer.broadcastChange('project', 'demo-proj');
+
+      // 8. Web UI serves crisp /favicon.ico, /icon.png & /manifest.webmanifest
+      webSrv = await startWebUiServer(engine, { port: 0, open: false });
+      const favResp = await fetch(webSrv.url + '/favicon.ico');
+      assert.equal(favResp.status, 200);
+      assert.ok((await favResp.arrayBuffer()).byteLength > 1000);
+      const pngResp = await fetch(webSrv.url + '/icon.png');
+      assert.equal(pngResp.status, 200);
+      assert.ok((await pngResp.arrayBuffer()).byteLength > 1000);
+      const webMf = await (await fetch(webSrv.url + '/manifest.webmanifest')).json();
+      assert.equal(webMf.name, 'Antigravity Sync');
+    } finally {
+      if (webSrv) webSrv.close();
+      if (engine) {
+        engine.stopWatchSync();
+        engine.stopLanServer();
+      }
+      try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+    }
+  });
+
   console.log(`\nResults: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

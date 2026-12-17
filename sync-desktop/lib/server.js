@@ -6,6 +6,8 @@ const path = require('node:path');
 const { exec, execFile } = require('node:child_process');
 
 const UI_HTML_PATH = path.join(__dirname, '..', 'ui', 'index.html');
+const UI_FAVICON_PATH = path.join(__dirname, '..', 'ui', 'favicon.ico');
+const UI_ICON_PNG_PATH = path.join(__dirname, '..', 'ui', 'icon.png');
 
 function readBodyBuffer(req, limitBytes = 250 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
@@ -113,6 +115,59 @@ function startWebUiServer(engine, { port = 45170, open = true } = {}) {
         const html = fs.readFileSync(UI_HTML_PATH, 'utf8');
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(html);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/favicon.ico') {
+        if (fs.existsSync(UI_FAVICON_PATH)) {
+          const buf = fs.readFileSync(UI_FAVICON_PATH);
+          res.writeHead(200, {
+            'Content-Type': 'image/x-icon',
+            'Content-Length': buf.length,
+            'Cache-Control': 'public, max-age=86400'
+          });
+          res.end(buf);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+
+      if (req.method === 'GET' && (pathname === '/icon.png' || pathname === '/apple-touch-icon.png')) {
+        if (fs.existsSync(UI_ICON_PNG_PATH)) {
+          const buf = fs.readFileSync(UI_ICON_PNG_PATH);
+          res.writeHead(200, {
+            'Content-Type': 'image/png',
+            'Content-Length': buf.length,
+            'Cache-Control': 'public, max-age=86400'
+          });
+          res.end(buf);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/manifest.webmanifest') {
+        const manifest = Buffer.from(JSON.stringify({
+          name: 'Antigravity Sync',
+          short_name: 'Antigravity Sync',
+          start_url: '/',
+          display: 'standalone',
+          theme_color: '#070b14',
+          background_color: '#070b14',
+          icons: [
+            { src: '/icon.png', sizes: '256x256', type: 'image/png', purpose: 'any' }
+          ]
+        }), 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'application/manifest+json; charset=utf-8',
+          'Content-Length': manifest.length,
+          'Cache-Control': 'no-store'
+        });
+        res.end(manifest);
         return;
       }
 
