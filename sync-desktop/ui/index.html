@@ -668,14 +668,14 @@
         </div>
       </div>
       <div class="topbar-actions">
-        <button class="btn btn-primary" data-act="sync">
+        <button class="btn btn-primary" id="btn-sync-all" data-act="sync" style="font-variant-numeric:tabular-nums">
           <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="23 4 23 10 17 10"></polyline>
             <polyline points="1 20 1 14 7 14"></polyline>
             <path d="M3.5 9a9 9 0 0 1 14.8-3.4L23 10"></path>
             <path d="M20.5 15a9 9 0 0 1-14.8 3.4L1 14"></path>
           </svg>
-          <span>Sync All</span>
+          <span id="btn-sync-all-label">Sync All</span>
         </button>
         <button class="btn-icon" id="btn-open-settings" title="Settings" aria-label="Settings">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1089,7 +1089,7 @@
           <label class="switch-row"><div class="switch-copy"><strong>Watch Project Folders on Idle</strong><small>Auto-syncs edited project repos shortly after you pause coding &amp; pings Android on LAN</small></div><input class="m3-switch" type="checkbox" id="watch-projects" /></label>
 
           <div class="grid2" style="align-items:center;margin-top:4px">
-            <label class="switch-row"><div class="switch-copy"><strong>Auto-Sync While Open</strong><small>Background periodic sync</small></div><input class="m3-switch" type="checkbox" id="auto-sync" /></label>
+            <label class="switch-row"><div class="switch-copy"><strong>Auto-Pull While Open</strong><small>Periodic pull of new remote updates (push stays manual)</small></div><input class="m3-switch" type="checkbox" id="auto-sync" /></label>
             <div class="field">
               <label>Auto-Sync Interval</label>
               <select id="auto-interval">
@@ -1231,7 +1231,41 @@
     let latestConfig = null;
     let logLines = [];
     let busy = false;
+    let bannerAllowed = false;
+    let toastDismissed = false;
+    let syncBtnFlashTimer = null;
+    let syncBtnFlashText = '';
     const $ = id => document.getElementById(id);
+
+    function allowBannerForUserAction() {
+      bannerAllowed = true;
+      toastDismissed = false;
+    }
+
+    function updateSyncBtnLabel(text) {
+      const el = $('btn-sync-all-label');
+      if (!el) return;
+      if (text) {
+        el.textContent = text;
+      } else if (syncBtnFlashText) {
+        el.textContent = syncBtnFlashText;
+      } else {
+        el.textContent = busy ? 'Syncing…' : 'Sync All';
+      }
+    }
+
+    function flashSyncBtn(text, ms = 3500) {
+      if (syncBtnFlashTimer) { clearTimeout(syncBtnFlashTimer); syncBtnFlashTimer = null; }
+      syncBtnFlashText = text || '';
+      updateSyncBtnLabel('');
+      if (syncBtnFlashText) {
+        syncBtnFlashTimer = setTimeout(() => {
+          syncBtnFlashTimer = null;
+          syncBtnFlashText = '';
+          updateSyncBtnLabel('');
+        }, ms);
+      }
+    }
 
     function esc(s) {
       return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -1294,26 +1328,39 @@
     $('status-card-toggle').addEventListener('click', () => $('status-card').classList.toggle('open'));
 
     /* ---- Progress & Banner ---- */
-    function setFileProgress(file) {
-      const pairs = [
-        [$('bt-file-box'), $('bt-file-name'), $('bt-file-stat'), $('bt-file-fill')],
-        [$('tx-file-box'), $('tx-file-name'), $('tx-file-stat'), $('tx-file-fill')]
-      ];
-      for (const [box, nameEl, statEl, fillEl] of pairs) {
-        if (!box) continue;
-        if (!file || !file.name) {
-          box.className = 'toast-file';
-          continue;
-        }
-        const isPull = file.direction === 'pull';
-        box.className = 'toast-file show';
-        const partSuffix = file.partLabel ? ` [${file.partLabel}]` : '';
-        nameEl.textContent = (isPull ? '↓ ' : '↑ ') + file.name + partSuffix;
-        const pct = Math.max(0, Math.min(100, Number(file.pct || 0)));
-        statEl.textContent = file.total > 0 ? `${fmtBytes(file.loaded)} / ${fmtBytes(file.total)} (${pct}%)` : `${pct}%`;
-        fillEl.style.width = `${pct}%`;
-        fillEl.parentElement.className = 'm3-progress ' + (isPull ? '' : 'ok');
+    function setFileProgressBox(box, nameEl, statEl, fillEl, file) {
+      if (!box) return;
+      if (!file || !file.name) {
+        box.className = 'toast-file';
+        return;
       }
+      const isPull = file.direction === 'pull';
+      box.className = 'toast-file show';
+      const partSuffix = file.partLabel ? ` [${file.partLabel}]` : '';
+      nameEl.textContent = (isPull ? '↓ ' : '↑ ') + file.name + partSuffix;
+      const pct = Math.max(0, Math.min(100, Number(file.pct || 0)));
+      statEl.textContent = file.total > 0 ? `${fmtBytes(file.loaded)} / ${fmtBytes(file.total)} (${pct}%)` : `${pct}%`;
+      fillEl.style.width = `${pct}%`;
+      fillEl.parentElement.className = 'm3-progress ' + (isPull ? '' : 'ok');
+    }
+
+    function setFileProgress(file) {
+      setFileProgressBox($('bt-file-box'), $('bt-file-name'), $('bt-file-stat'), $('bt-file-fill'), file);
+      setFileProgressBox($('tx-file-box'), $('tx-file-name'), $('tx-file-stat'), $('tx-file-fill'), file);
+    }
+
+    function updateTransfersProgress(plain, pct, file) {
+      const txWrap = $('tx-prog-wrap');
+      const txFill = $('tx-prog-fill');
+      if (busy && plain) $('tx-phase').textContent = plain;
+      if (typeof pct === 'number') {
+        const clamped = `${Math.max(0, Math.min(100, pct))}%`;
+        txWrap.style.display = 'block';
+        txFill.style.width = clamped;
+      } else {
+        txWrap.style.display = 'none';
+      }
+      setFileProgressBox($('tx-file-box'), $('tx-file-name'), $('tx-file-stat'), $('tx-file-fill'), file || null);
     }
 
     function setBanner(kind, html, pct, file) {
@@ -1321,31 +1368,28 @@
       const msg = $('bt-msg');
       const progWrap = $('bt-prog-wrap');
       const progFill = $('bt-prog-fill');
-      const txWrap = $('tx-prog-wrap');
-      const txFill = $('tx-prog-fill');
       if (!html) {
         b.className = 'toast';
         msg.innerHTML = '';
         progWrap.style.display = 'none';
-        txWrap.style.display = 'none';
-        setFileProgress(null);
+        setFileProgressBox($('bt-file-box'), $('bt-file-name'), $('bt-file-stat'), $('bt-file-fill'), null);
+        if (!busy) {
+          $('tx-prog-wrap').style.display = 'none';
+          setFileProgressBox($('tx-file-box'), $('tx-file-name'), $('tx-file-stat'), $('tx-file-fill'), null);
+        }
         return;
       }
       b.className = 'toast show ' + (kind || 'info');
       msg.innerHTML = html;
-      const plain = msg.textContent || '';
-      if (busy) $('tx-phase').textContent = plain;
       if (typeof pct === 'number') {
         const clamped = `${Math.max(0, Math.min(100, pct))}%`;
         progWrap.style.display = 'block';
         progFill.style.width = clamped;
-        txWrap.style.display = 'block';
-        txFill.style.width = clamped;
       } else {
         progWrap.style.display = 'none';
-        txWrap.style.display = 'none';
       }
-      setFileProgress(file || null);
+      setFileProgressBox($('bt-file-box'), $('bt-file-name'), $('bt-file-stat'), $('bt-file-fill'), file || null);
+      updateTransfersProgress(msg.textContent || '', pct, file);
     }
 
     function setBusy(v) {
@@ -1361,6 +1405,7 @@
         $('tx-phase').textContent = (latestStatus && latestStatus.lastError)
           ? 'Completed with issues'
           : ((latestStatus && latestStatus.lastSyncAt) ? 'Sync complete — Ready' : 'Idle — Ready to sync');
+        updateSyncBtnLabel('');
       }
       updateBadges();
     }
@@ -1602,21 +1647,23 @@
     };
     window.testProject = async name => {
       if (!(await saveConfig(true))) return;
+      allowBannerForUserAction();
       setBusy(true);
       setBanner('info', `Testing GitHub repository for ${esc(name)}...`);
       try {
         const r = await api('/api/projects/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
-        setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
-      } finally { setBusy(false); loadAll(); }
+        if (!toastDismissed) setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
+      } finally { bannerAllowed = false; setBusy(false); loadAll(); }
     };
     window.syncProject = async name => {
       if (!(await saveConfig(true))) return;
+      allowBannerForUserAction();
       setBusy(true);
       setBanner('info', `Syncing ${esc(name)}...`, 20);
       try {
         const r = await api('/api/projects/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, direction: 'bidirectional' }) });
-        setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
-      } finally { setBusy(false); loadAll(); }
+        if (!toastDismissed) setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
+      } finally { bannerAllowed = false; setBusy(false); loadAll(); }
     };
 
     /* ---- Transfers & Logs Classifier ---- */
@@ -2138,7 +2185,11 @@
       closeSettings();
       runGlobalAction('sync');
     });
-    $('btn-bt-close').addEventListener('click', () => setBanner('', ''));
+    $('btn-bt-close').addEventListener('click', () => {
+      toastDismissed = true;
+      bannerAllowed = false;
+      setBanner('', '');
+    });
     $('btn-bt-log').addEventListener('click', () => {
       const open = $('bt-log').classList.toggle('open');
       $('btn-bt-log').textContent = open ? 'Logs ▾' : 'Logs ▴';
@@ -2266,6 +2317,7 @@
 
     async function runGlobalAction(act) {
       if (!(await saveConfig(true))) return;
+      allowBannerForUserAction();
       setBusy(true);
       $('btn-cancel-sync').disabled = false;
       $('tx-btn-stop').disabled = false;
@@ -2274,29 +2326,31 @@
           setBanner('info', 'Scanning Antigravity workspaces, parent folders, and .git remotes...');
           const r = await api('/api/projects/discover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
           if (r.ok && r.config) populate(r.config, r.status);
-          setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
+          if (!toastDismissed) setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
         } else if (act === 'test') {
           setBanner('info', `Testing ${esc(activeTab)} connection...`);
           const r = await api('/api/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: activeTab }) });
-          setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
+          if (!toastDismissed) setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
         } else if (act === 'gd-auth') {
           setBanner('info', 'Complete Google Sign-In in the browser window that just opened...');
           const r = await api('/api/gdrive/auth', { method: 'POST' });
-          setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
+          if (!toastDismissed) setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error));
         } else {
           const dryRun = act === 'preview';
           const direction = (act === 'push' || act === 'pull') ? act : 'bidirectional';
           setBanner('info', dryRun ? 'Computing dry-run preview...' : `Running ${direction} sync across Chats & all projects...`, 15);
           const r = await api('/api/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ direction, dryRun }) });
-          const lines = [`<strong>${esc(r.message || r.error || 'Done')}</strong>`];
-          if (Array.isArray(r.projectResults) && r.projectResults.length) {
-            for (const pr of r.projectResults) lines.push(`• ${esc(pr.message || pr.name)}`);
+          if (!toastDismissed) {
+            const lines = [`<strong>${esc(r.message || r.error || 'Done')}</strong>`];
+            if (Array.isArray(r.projectResults) && r.projectResults.length) {
+              for (const pr of r.projectResults) lines.push(`• ${esc(pr.message || pr.name)}`);
+            }
+            if (!dryRun && r.chatsChanged) lines.push('Refresh Antigravity if newly pulled chats do not appear immediately.');
+            setBanner(r.ok ? (dryRun ? 'info' : 'ok') : 'err', lines.join('<br>'));
           }
-          if (!dryRun && r.chatsChanged) lines.push('Refresh Antigravity if newly pulled chats do not appear immediately.');
-          setBanner(r.ok ? (dryRun ? 'info' : 'ok') : 'err', lines.join('<br>'));
         }
-      } catch (e) { setBanner('err', esc(e.message)); }
-      finally { setBusy(false); loadAll(); }
+      } catch (e) { if (!toastDismissed) setBanner('err', esc(e.message)); }
+      finally { bannerAllowed = false; setBusy(false); loadAll(); }
     }
     document.querySelectorAll('[data-act]').forEach(btn => btn.addEventListener('click', () => runGlobalAction(btn.dataset.act)));
 
@@ -2311,13 +2365,14 @@
         return;
       }
       if (!confirm(`Compact flattens ${s.totalDeltaCount} remote delta file(s) into a fresh base snapshot on GitHub by uploading the full compressed chat DB(s). Small delta chains (1–4 deltas) don't need compacting.\n\nContinue?`)) return;
+      allowBannerForUserAction();
       setBusy(true);
       setBanner('info', 'Compacting remote delta chains and pruning old blobs...', 25);
       try {
         const r = await api('/api/health/compact', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-        setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error || 'Done'));
-      } catch (e) { setBanner('err', esc(e.message)); }
-      finally { setBusy(false); await loadAll(); await loadHealthAndBackups(); }
+        if (!toastDismissed) setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error || 'Done'));
+      } catch (e) { if (!toastDismissed) setBanner('err', esc(e.message)); }
+      finally { bannerAllowed = false; setBusy(false); await loadAll(); await loadHealthAndBackups(); }
     });
     $('hl-chat-list').addEventListener('click', async e => {
       const btn = e.target.closest('button');
@@ -2334,13 +2389,14 @@
         const chatItem = ((latestHealth && latestHealth.chats) || []).find(c => c.convId === btn.dataset.compactChat);
         const estUp = chatItem ? fmtBytes(Math.round((chatItem.size || 0) * 0.24)) : 'the full chat DB';
         if (!confirm(`Compact replaces this chat's remote deltas with a fresh full base snapshot by uploading ~${estUp} to GitHub.\n\nContinue?`)) return;
+        allowBannerForUserAction();
         setBusy(true);
         setBanner('info', `Compacting chat ${esc(btn.dataset.compactChat.slice(0, 8))}...`, 30);
         try {
           const r = await api('/api/health/compact', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ convId: btn.dataset.compactChat }) });
-          setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error || 'Done'));
-        } catch (err) { setBanner('err', esc(err.message)); }
-        finally { setBusy(false); await loadAll(); await loadHealthAndBackups(); }
+          if (!toastDismissed) setBanner(r.ok ? 'ok' : 'err', esc(r.message || r.error || 'Done'));
+        } catch (err) { if (!toastDismissed) setBanner('err', esc(err.message)); }
+        finally { bannerAllowed = false; setBusy(false); await loadAll(); await loadHealthAndBackups(); }
       }
     });
     document.querySelectorAll('[data-bfilter]').forEach(btn => btn.addEventListener('click', () => {
@@ -2415,17 +2471,37 @@
       try {
         const ev = JSON.parse(e.data);
         if (ev.type === 'progress' && ev.data) {
+          const d = ev.data;
           if (!busy) setBusy(true);
-          const pct = ev.data.total > 0 ? Math.round((ev.data.current / ev.data.total) * 100) : 20;
-          setBanner('info', esc(ev.data.phase) + (ev.data.total > 0 ? ` (${ev.data.current}/${ev.data.total})` : ''), pct, ev.data.file || null);
+          const filePct = (d.file && typeof d.file.pct === 'number' && (d.file.total > 0 || d.file.pct > 0))
+            ? Math.max(0, Math.min(100, Math.round(Number(d.file.pct))))
+            : null;
+          const stepPct = d.total > 0 ? Math.max(0, Math.min(100, Math.round((d.current / d.total) * 100))) : null;
+          const livePct = filePct !== null ? filePct : stepPct;
+          const isPull = (d.file && d.file.direction === 'pull') || d.direction === 'pull_new' || d.direction === 'pull' || /pull/i.test(d.phase || '');
+          const isPush = (d.file && d.file.direction === 'upload') || d.direction === 'push' || /upload|push/i.test(d.phase || '');
+          const arrow = isPush ? '↑ ' : (isPull ? '↓ ' : '');
+          updateSyncBtnLabel(livePct !== null ? `${arrow}${livePct}%` : (d.isAuto ? '↓ Checking…' : 'Syncing…'));
+          const phaseTxt = (d.phase || 'Syncing...') + (d.total > 0 ? ` (${d.current}/${d.total})` : '');
+          const barPct = stepPct !== null ? stepPct : (filePct !== null ? filePct : 20);
+          updateTransfersProgress(phaseTxt, barPct, d.file || null);
+          if (!d.isAuto && bannerAllowed && !toastDismissed) {
+            setBanner('info', esc(phaseTxt), barPct, d.file || null);
+          }
         } else if (ev.type === 'sync_complete' && ev.data) {
           const d = ev.data;
+          const canShow = !d.isAuto && bannerAllowed && !toastDismissed;
+          bannerAllowed = false;
           setBusy(false);
-          if (d.cancelled) {
-            setBanner('info', 'Sync cancelled by user');
-          } else {
-            const msg = d.summary || d.error || (d.ok ? 'Sync complete' : 'Sync failed');
-            setBanner(d.ok ? 'ok' : 'err', (d.ok ? '✓ ' : '') + esc(msg));
+          if (canShow) {
+            if (d.cancelled) {
+              setBanner('info', 'Sync cancelled by user');
+            } else {
+              const msg = d.message || d.summary || d.error || (d.ok ? 'Sync complete' : 'Sync failed');
+              setBanner(d.ok ? 'ok' : 'err', (d.ok ? '✓ ' : '') + esc(msg));
+            }
+          } else if (d.ok && !d.cancelled && (Number(d.pulled || 0) > 0 || Number(d.merged || 0) > 0 || d.chatsChanged)) {
+            flashSyncBtn('✓ Pulled', 3500);
           }
           loadAll();
         } else if (ev.type === 'log' && ev.data && ev.data.line) {
@@ -2442,7 +2518,15 @@
       } catch {}
     };
 
-    loadAll();
+    loadAll().then(() => {
+      // Automatically pull any new remote chats/files on app open (never pushes!)
+      api('/api/sync/check-pull', { method: 'POST' }).catch(() => {});
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        api('/api/sync/check-pull', { method: 'POST' }).catch(() => {});
+      }
+    });
   </script>
 </body>
 </html>

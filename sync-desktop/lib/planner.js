@@ -36,8 +36,12 @@ function sameContent(a, b) {
 }
 
 function normalizeDirection(d) {
-  if (d === 'push' || d === 'pull') return d;
+  if (d === 'push' || d === 'pull' || d === 'pull_new') return d;
   return 'bidirectional';
+}
+
+function isPullOnly(d) {
+  return d === 'pull' || d === 'pull_new';
 }
 
 function allowDelete(isChat, cfg) {
@@ -56,6 +60,7 @@ function planSync(baseMap, localMap, remoteMap, cfg, direction, excludedProjects
   const toDeleteLocal = [];
   const toDeleteRemote = [];
   const conflicts = [];
+  const deferredKeys = new Set();
   let unchangedCount = 0;
 
   const skipLogs = cfg && cfg.skipSystemLogs !== undefined ? Boolean(cfg.skipSystemLogs) : true;
@@ -115,6 +120,28 @@ function planSync(baseMap, localMap, remoteMap, cfg, direction, excludedProjects
     if (dir === 'push') {
       if (local) toPush.push(key);
       else if (base && remote && allowDelete(isChat, cfg)) toDeleteRemote.push(key);
+      continue;
+    }
+
+    if (dir === 'pull_new') {
+      // Smart app-open / background pull: pull ONLY genuinely new remote changes;
+      // NEVER push and NEVER overwrite unpushed local edits!
+      if (remote) {
+        if (base && sameContent(remote, base)) {
+          unchangedCount++;
+        } else if (local && isSmartMergeKey(key)) {
+          toMerge.push(key);
+        } else if (!local || (base && sameContent(local, base))) {
+          toPull.push(key);
+        } else {
+          deferredKeys.add(key);
+          unchangedCount++;
+        }
+      } else if (base && local && remoteTombstone && sameContent(local, base) && allowDelete(isChat, cfg)) {
+        toDeleteLocal.push(key);
+      } else {
+        unchangedCount++;
+      }
       continue;
     }
 
@@ -206,6 +233,7 @@ function planSync(baseMap, localMap, remoteMap, cfg, direction, excludedProjects
     toDeleteLocal,
     toDeleteRemote,
     conflicts,
+    deferredKeys,
     unchangedCount,
     pushCount: toPush.length,
     pullCount: toPull.length,
@@ -223,4 +251,4 @@ function planSync(baseMap, localMap, remoteMap, cfg, direction, excludedProjects
   };
 }
 
-module.exports = { planSync, normalizeDirection, sameContent, isSmartMergeKey };
+module.exports = { planSync, normalizeDirection, isPullOnly, sameContent, isSmartMergeKey };

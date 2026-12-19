@@ -703,6 +703,23 @@ async function syncSingleProjectRepo({
     const baseCount = Object.keys(baseEntries).length;
     if (headSha && projectState.lastCommitSha && headSha === projectState.lastCommitSha
         && baseCount > 0 && projectState.githubRepo === project.githubRepo) {
+      if (direction === 'pull_new') {
+        // Remote branch HEAD has not moved since last sync — nothing new to pull!
+        result.ok = true;
+        result.dryRun = dryRun;
+        result.plan = {
+          pushCount: 0, pullCount: 0, deleteLocalCount: 0, deleteRemoteCount: 0,
+          conflictCount: 0, unchangedCount: baseCount,
+          toPush: [], toPull: [], toDeleteLocal: [], toDeleteRemote: [], conflicts: []
+        };
+        if (!dryRun) {
+          projectState.lastSyncAt = Date.now();
+          projectState.lastSummary = `Up to date (${baseCount} files)`;
+          projectState.lastError = '';
+        }
+        result.message = `${project.name}: Up to date (${baseCount} files)`;
+        return result;
+      }
       const quickIgnores = mergeGitIgnorePatterns(projectDir, cfg.ignorePatterns, projCustomIgnores);
       const nextQuickStatCache = {};
       const quickLocal = scanProjectWithGitSha1(
@@ -859,15 +876,26 @@ async function syncSingleProjectRepo({
       return result;
     }
 
+    const deferredKeys = plan.deferredKeys || new Set();
+    const prevBaseEntries = projectState.baseEntries || {};
+
     if (!plan.hasChanges()) {
       const cleanBase = { ...remoteEntries };
       for (const pk of protectedLocalKeys) delete cleanBase[pk];
+      for (const dk of deferredKeys) {
+        if (prevBaseEntries[dk]) cleanBase[dk] = prevBaseEntries[dk];
+        else delete cleanBase[dk];
+      }
       projectState.lastSyncAt = Date.now();
       projectState.githubRepo = project.githubRepo;
       projectState.githubBranch = branch;
-      projectState.lastCommitSha = headSha || '';
+      if (deferredKeys.size === 0) {
+        projectState.lastCommitSha = headSha || '';
+      }
       projectState.lastLocalDir = currentLocalDir;
-      projectState.lastSummary = `Up to date (${plan.unchangedCount} files)`;
+      projectState.lastSummary = deferredKeys.size === 0
+        ? `Up to date (${plan.unchangedCount} files)`
+        : `${deferredKeys.size} file(s) need manual Sync to merge`;
       projectState.lastError = '';
       projectState.baseEntries = cleanBase;
       projectState.statCache = nextStatCache;
@@ -878,6 +906,10 @@ async function syncSingleProjectRepo({
     const conflictByKey = new Map(plan.conflicts.map(c => [c.key, c]));
     const nextBase = { ...remoteEntries };
     for (const pk of protectedLocalKeys) delete nextBase[pk];
+    for (const dk of deferredKeys) {
+      if (prevBaseEntries[dk]) nextBase[dk] = prevBaseEntries[dk];
+      else delete nextBase[dk];
+    }
     const shortKey = k => k.slice(`${FILES_PREFIX}${project.name}/`.length);
 
     // 3b. Attempt clean 3-way line-level auto-merge for concurrently edited text/code files!
@@ -1208,7 +1240,9 @@ async function syncSingleProjectRepo({
     projectState.lastSyncAt = Date.now();
     projectState.githubRepo = project.githubRepo;
     projectState.githubBranch = branch;
-    projectState.lastCommitSha = headSha || '';
+    if (deferredKeys.size === 0) {
+      projectState.lastCommitSha = headSha || '';
+    }
     projectState.lastLocalDir = currentLocalDir;
     projectState.lastSummary = sumTxt;
     projectState.lastError = '';

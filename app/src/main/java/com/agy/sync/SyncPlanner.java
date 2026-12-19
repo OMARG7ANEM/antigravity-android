@@ -21,6 +21,7 @@ public final class SyncPlanner {
     public static final String DIR_BIDIRECTIONAL = "bidirectional";
     public static final String DIR_PUSH = "push";
     public static final String DIR_PULL = "pull";
+    public static final String DIR_PULL_NEW = "pull_new";
 
     public static final class Conflict {
         public final String key;
@@ -55,6 +56,8 @@ public final class SyncPlanner {
         public final List<String> toDeleteLocal = new ArrayList<>();
         public final List<String> toDeleteRemote = new ArrayList<>();
         public final List<Conflict> conflicts = new ArrayList<>();
+        /** Keys skipped during pull_new because both local & remote changed (preserve prevBaseEntries!). */
+        public final Set<String> deferredKeys = new TreeSet<>();
         public int unchangedCount = 0;
 
         public boolean hasChanges() {
@@ -192,6 +195,29 @@ public final class SyncPlanner {
                 continue;
             }
 
+            if (DIR_PULL_NEW.equals(dir)) {
+                // Smart app-open / background pull: pull ONLY genuinely new remote changes;
+                // NEVER push and NEVER overwrite unpushed local edits!
+                if (remote != null) {
+                    if (base != null && sameContent(remote, base)) {
+                        plan.unchangedCount++;
+                    } else if (local != null && isSmartMergeKey(key)) {
+                        plan.toMerge.add(key);
+                    } else if (local == null || (base != null && sameContent(local, base))) {
+                        plan.toPull.add(key);
+                    } else {
+                        plan.deferredKeys.add(key);
+                        plan.unchangedCount++;
+                    }
+                } else if (base != null && local != null && remoteTombstone
+                        && sameContent(local, base) && allowDelete(isChat, cfg)) {
+                    plan.toDeleteLocal.add(key);
+                } else {
+                    plan.unchangedCount++;
+                }
+                continue;
+            }
+
             if (DIR_PULL.equals(dir)) {
                 if (remote != null) {
                     if (local != null && isSmartMergeKey(key)) {
@@ -300,7 +326,12 @@ public final class SyncPlanner {
 
     public static String normalizeDirection(String d) {
         if (DIR_PUSH.equalsIgnoreCase(d)) return DIR_PUSH;
+        if (DIR_PULL_NEW.equalsIgnoreCase(d)) return DIR_PULL_NEW;
         if (DIR_PULL.equalsIgnoreCase(d)) return DIR_PULL;
         return DIR_BIDIRECTIONAL;
+    }
+
+    public static boolean isPullOnly(String d) {
+        return DIR_PULL.equalsIgnoreCase(d) || DIR_PULL_NEW.equalsIgnoreCase(d);
     }
 }

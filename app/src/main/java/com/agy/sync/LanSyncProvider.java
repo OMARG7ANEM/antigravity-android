@@ -451,15 +451,26 @@ public final class LanSyncProvider implements SyncProvider {
                 return result;
             }
             if (!plan.hasChanges()) {
+                Map<String, SyncManifest.Entry> prevBaseCopy = new LinkedHashMap<>();
+                for (Map.Entry<String, SyncManifest.Entry> e : projectState.baseEntries.entrySet()) {
+                    prevBaseCopy.put(e.getKey(), e.getValue().copy());
+                }
                 projectState.lastSyncAt = System.currentTimeMillis();
                 projectState.lastLocalDir = currentLocalDir;
-                projectState.lastSummary = "Up to date via LAN (" + plan.unchangedCount + " files)";
+                projectState.lastSummary = plan.deferredKeys.isEmpty()
+                        ? ("Up to date via LAN (" + plan.unchangedCount + " files)")
+                        : (plan.deferredKeys.size() + " file(s) need manual Sync to merge");
                 projectState.lastError = "";
                 projectState.baseEntries.clear();
                 for (Map.Entry<String, SyncManifest.Entry> e : remoteEntries.entrySet()) {
-                    if (!protectedLocalKeys.contains(e.getKey())) {
-                        projectState.baseEntries.put(e.getKey(), e.getValue().copy());
+                    String k = e.getKey();
+                    if (protectedLocalKeys.contains(k)) continue;
+                    if (plan.deferredKeys.contains(k)) {
+                        SyncManifest.Entry oldB = prevBaseCopy.get(k);
+                        if (oldB != null) projectState.baseEntries.put(k, oldB);
+                        continue;
                     }
+                    projectState.baseEntries.put(k, e.getValue().copy());
                 }
                 projectState.statCache.clear();
                 projectState.statCache.putAll(nextStatCache);
@@ -471,9 +482,14 @@ public final class LanSyncProvider implements SyncProvider {
             for (SyncPlanner.Conflict c : plan.conflicts) conflictMap.put(c.key, c);
             final Map<String, SyncManifest.Entry> nextBase = new ConcurrentHashMap<>();
             for (Map.Entry<String, SyncManifest.Entry> e : remoteEntries.entrySet()) {
-                if (!protectedLocalKeys.contains(e.getKey())) {
-                    nextBase.put(e.getKey(), e.getValue().copy());
+                String k = e.getKey();
+                if (protectedLocalKeys.contains(k)) continue;
+                if (plan.deferredKeys.contains(k)) {
+                    SyncManifest.Entry oldB = projectState.baseEntries.get(k);
+                    if (oldB != null) nextBase.put(k, oldB.copy());
+                    continue;
                 }
+                nextBase.put(k, e.getValue().copy());
             }
             final SyncProvider.RichProgressCallback rich = (progress instanceof SyncProvider.RichProgressCallback)
                     ? (SyncProvider.RichProgressCallback) progress : null;

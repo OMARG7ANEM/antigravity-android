@@ -317,10 +317,23 @@ public class MainActivity extends Activity
         refreshTheme();
     }
 
+    private final Runnable appOpenPullRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!activityResumed) return;
+            try {
+                com.agy.sync.SyncManager.getInstance(MainActivity.this).triggerAppOpenPullAsync();
+            } catch (Throwable t) {
+                Log.w(TAG, "App-open pull check error: " + t.getMessage());
+            }
+        }
+    };
+
     @Override
     protected void onPause() {
         activityResumed = false;
         handler.removeCallbacks(pollServer);
+        handler.removeCallbacks(appOpenPullRunnable);
         if (webViewHost != null) {
             AppLifecycle.pause(webViewHost.getWebView());
         }
@@ -344,6 +357,8 @@ public class MainActivity extends Activity
         refreshTheme();
         handler.removeCallbacks(pollServer);
         handler.post(pollServer);
+        handler.removeCallbacks(appOpenPullRunnable);
+        handler.postDelayed(appOpenPullRunnable, 1500L);
     }
 
     private void refreshTheme() {

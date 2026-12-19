@@ -18,7 +18,7 @@ const {
   computeProjectRegistryContentHash
 } = require('./path-rules');
 const { LocalScanner, sha256Buffer, exportProjectRegistryJson, mergeProjectRegistryJson } = require('./scanner');
-const { planSync, normalizeDirection } = require('./planner');
+const { planSync, normalizeDirection, isPullOnly } = require('./planner');
 const {
   exportSummariesJson,
   computeSummariesContentHash,
@@ -76,7 +76,13 @@ function cloneEntry(e) {
   return copy;
 }
 
+const APP_OPEN_PULL_COOLDOWN_MS = 25_000;
+
 function effectiveProjectDirection(globalDir, projDir) {
+  if (globalDir === 'pull_new') {
+    if (projDir === 'push_only') return null;
+    return 'pull_new';
+  }
   if (globalDir === 'push' || globalDir === 'pull') return globalDir;
   if (projDir === 'pull_only') return 'pull';
   if (projDir === 'push_only') return 'push';
@@ -112,6 +118,9 @@ class SyncEngine extends EventEmitter {
     this.projectWatchTimer = null;
     this.pendingWatchProjects = new Set();
     this.lastSyncFinishMs = 0;
+    this.lastAppOpenPullMs = 0;
+    this.activeSyncIsAuto = false;
+    this.activeSyncDirection = 'bidirectional';
     this.activeAbort = null;
     this.activeConflict = null;
     this.lanServer = new LanSyncServer(this);
@@ -174,7 +183,15 @@ class SyncEngine extends EventEmitter {
     this.emit('event', {
       type: 'progress',
       timestamp: Date.now(),
-      data: { phase, current, total, running: this.running, file }
+      data: {
+        phase,
+        current,
+        total,
+        running: this.running,
+        isAuto: this.activeSyncIsAuto,
+        direction: this.activeSyncDirection,
+        file
+      }
     });
   }
 
@@ -214,6 +231,8 @@ class SyncEngine extends EventEmitter {
     return {
       ok: true,
       running: this.running,
+      isAuto: this.activeSyncIsAuto,
+      direction: this.activeSyncDirection,
       phase: this.phase,
       progressCurrent: this.progressCurrent,
       progressTotal: this.progressTotal,
@@ -236,6 +255,29 @@ class SyncEngine extends EventEmitter {
     };
   }
 
+  /**
+   * Checks remote when the app opens and pulls ONLY if there are new remote updates.
+   * Never pushes local edits and never clobbers unpushed local changes.
+   */
+  triggerAppOpenPull() {
+    if (this.running) return { ok: true, started: false, reason: 'busy' };
+    const now = Date.now();
+    if (this.lastAppOpenPullMs > 0 && (now - this.lastAppOpenPullMs) < APP_OPEN_PULL_COOLDOWN_MS) {
+      return { ok: true, started: false, reason: 'cooldown' };
+    }
+    if (this.lastSyncFinishMs > 0 && (now - this.lastSyncFinishMs) < APP_OPEN_PULL_COOLDOWN_MS) {
+      return { ok: true, started: false, reason: 'recent_sync' };
+    }
+    const cfg = this.configStore.loadConfig();
+    const hasDedicated = (cfg.projectMappings || []).some(m => m && m.enabled !== false && m.githubRepo && m.githubRepo.trim());
+    if (!hasGlobalStoreConfigured(cfg) && !hasDedicated) {
+      return { ok: true, started: false, reason: 'not_configured' };
+    }
+    this.lastAppOpenPullMs = now;
+    this.runSync({ direction: 'pull_new', dryRun: false, isAuto: true, interactive: false }).catch(() => {});
+    return { ok: true, started: true };
+  }
+
   rescheduleAutoSync() {
     if (this.autoTimer) {
       clearInterval(this.autoTimer);
@@ -247,7 +289,7 @@ class SyncEngine extends EventEmitter {
     this.log(`Auto-sync scheduled every ${cfg.autoSyncIntervalMinutes} min (${cfg.provider} + all project repos)`);
     this.autoTimer = setInterval(() => {
       if (!this.running) {
-        this.runSync({ direction: 'bidirectional', dryRun: false, isAuto: true }).catch(() => {});
+        this.runSync({ direction: 'pull_new', dryRun: false, isAuto: true, interactive: false }).catch(() => {});
       }
     }, ms);
     if (this.autoTimer.unref) this.autoTimer.unref();
@@ -316,58 +358,22 @@ class SyncEngine extends EventEmitter {
   }
 
   _scheduleProjectWatchTrigger(delayMs) {
-    if (this.projectWatchTimer) clearTimeout(this.projectWatchTimer);
-    this.projectWatchTimer = setTimeout(async () => {
+    // Push is manual-only (triggered only when user presses Sync), so local project
+    // edits do not auto-push in the background.
+    if (this.projectWatchTimer) {
+      clearTimeout(this.projectWatchTimer);
       this.projectWatchTimer = null;
-      if (this.running || this.pendingWatchProjects.size === 0) return;
-      const dirtyProjects = [...this.pendingWatchProjects];
-      this.pendingWatchProjects.clear();
-      for (const pName of dirtyProjects) {
-        if (this.running) break;
-        this.log(`[Watch] [${pName}] File edits settled — syncing project...`);
-        try {
-          const res = await this.runSync({ direction: 'bidirectional', dryRun: false, isAuto: true, interactive: false, project: pName });
-          if (res && res.ok) {
-            this.lanServer.broadcastChange('project', pName);
-          }
-        } catch {}
-      }
-    }, delayMs);
-    if (this.projectWatchTimer.unref) this.projectWatchTimer.unref();
+    }
+    this.pendingWatchProjects.clear();
   }
 
   _scheduleWatchTrigger(convDir, delayMs) {
-    if (this.watchTimer) clearTimeout(this.watchTimer);
-    this.watchTimer = setTimeout(() => {
+    // Push is manual-only (triggered only when user presses Sync), so local chat
+    // writes do not auto-push in the background.
+    if (this.watchTimer) {
+      clearTimeout(this.watchTimer);
       this.watchTimer = null;
-      if (this.running) return;
-      // Avoid syncing mid-stream while Antigravity is actively writing a -wal file
-      let walHot = false;
-      try {
-        const now = Date.now();
-        for (const f of fs.readdirSync(convDir)) {
-          if (!f.endsWith('-wal')) continue;
-          const st = fs.statSync(path.join(convDir, f));
-          if (st.size > 0 && (now - st.mtimeMs) < 3000) {
-            walHot = true;
-            break;
-          }
-        }
-      } catch {}
-      if (walHot && this.watchBusyRetries < 3) {
-        this.watchBusyRetries++;
-        this._scheduleWatchTrigger(convDir, 5000);
-        return;
-      }
-      this.watchBusyRetries = 0;
-      this.log('[Watch] Chat activity settled — syncing delta...');
-      this.runSync({ direction: 'bidirectional', dryRun: false, isAuto: true, interactive: false, chatsOnly: true })
-        .then(res => {
-          if (res && res.ok) this.lanServer.broadcastChange('chats', '');
-        })
-        .catch(() => {});
-    }, delayMs);
-    if (this.watchTimer.unref) this.watchTimer.unref();
+    }
   }
 
   stopWatchSync() {
@@ -720,6 +726,8 @@ class SyncEngine extends EventEmitter {
     this.running = true;
     this.activeAbort = new AbortController();
     const normDir = normalizeDirection(direction);
+    this.activeSyncIsAuto = Boolean(isAuto);
+    this.activeSyncDirection = normDir;
     const cfg = this.configStore.loadConfig();
     const state = this.configStore.loadState();
     const scanner = new LocalScanner(cfg, this.configStore.syncHome, this.configStore.tempDir);
@@ -796,6 +804,7 @@ class SyncEngine extends EventEmitter {
         if (!dryRun) fs.mkdirSync(projDir, { recursive: true });
 
         const projDirMode = effectiveProjectDirection(normDir, proj.syncDirection);
+        if (!projDirMode) continue;
         this.log(`${dryRun ? '[Preview]' : '[Repo]'} ${proj.name} (${proj.githubRepo}@${proj.githubBranch || 'main'}${projDirMode !== 'bidirectional' ? ` • ${projDirMode}` : ''})`);
         this._progress(`Syncing ${proj.name} (${i + 1}/${targets.length})...`, i + 1, targets.length);
 
@@ -872,7 +881,11 @@ class SyncEngine extends EventEmitter {
       const result = {
         ok: allOk,
         dryRun,
+        isAuto: Boolean(isAuto),
         direction: normDir,
+        pushed: aggPush,
+        pulled: aggPull,
+        merged: aggMerge,
         provider: activeProviderName,
         plan: planOut,
         projectResults,
@@ -888,7 +901,7 @@ class SyncEngine extends EventEmitter {
       state.lastError = errMsg;
       this.configStore.saveState(state);
       this.log('[ERR] ' + errMsg);
-      const errRes = { ok: false, error: errMsg, provider: activeProviderName, projectResults };
+      const errRes = { ok: false, isAuto: Boolean(isAuto), direction: normDir, error: errMsg, provider: activeProviderName, projectResults };
       this.emit('event', { type: 'sync_complete', timestamp: Date.now(), data: errRes });
       return errRes;
     } finally {
@@ -898,6 +911,8 @@ class SyncEngine extends EventEmitter {
       this.activeAbort = null;
       this.activeConflict = null;
       this.lastSyncFinishMs = Date.now();
+      this.activeSyncIsAuto = false;
+      this.activeSyncDirection = 'bidirectional';
       this.running = false;
     }
   }
@@ -1016,7 +1031,7 @@ class SyncEngine extends EventEmitter {
 
     if (choice === 'keep_local') {
       scanner.saveConflictBackup(key, remoteBytes, false, remoteDeviceName);
-      if (normDir === 'pull') {
+      if (isPullOnly(normDir)) {
         if (baseEntry) localBaseOverrides[key] = cloneEntry(baseEntry);
         else delete localBaseOverrides[key];
         this.log(`[Main PC] "${title}": kept PC version (${localSteps} steps); ignored ${remoteSide} pull`);
@@ -1113,12 +1128,17 @@ class SyncEngine extends EventEmitter {
           project: ''
         };
         localItems.set(key, { entry: customEntry, readBytes: () => cRes.mergedBytes });
-        localBaseOverrides[key] = customEntry;
+        if (isPullOnly(normDir)) {
+          if (remoteEntry) localBaseOverrides[key] = cloneEntry(remoteEntry);
+          else if (baseEntry) localBaseOverrides[key] = cloneEntry(baseEntry);
+        } else {
+          localBaseOverrides[key] = customEntry;
+        }
         verifiedAgainstRemoteKeys.add(key);
         if (cRes.mergedSteps >= remoteSteps) mergeCommonPrefixByKey.set(key, commonPrefix);
         const rIdx = (dl && dl.rowIndex) || computeConversationRowIndex(remoteBytes, this.configStore.tempDir);
         if (rIdx) remoteRowIndexByKey.set(key, rIdx);
-        if (normDir !== 'pull' && !effectivePushKeys.includes(key)) effectivePushKeys.push(key);
+        if (!isPullOnly(normDir) && !effectivePushKeys.includes(key)) effectivePushKeys.push(key);
         this.log(`[Conflict] "${title}": kept selected messages (+${cRes.selectedLocalCount} PC & +${cRes.selectedRemoteCount} ${remoteSide} steps -> ${cRes.mergedSteps} total)`);
         return { chatsChanged: true, mergedDelta: 1, pulledDelta: 0 };
       }
@@ -1160,12 +1180,17 @@ class SyncEngine extends EventEmitter {
       project: ''
     };
     localItems.set(key, { entry: mergedEntry, readBytes: () => mRes.mergedBytes });
-    localBaseOverrides[key] = mergedEntry;
+    if (isPullOnly(normDir)) {
+      if (remoteEntry) localBaseOverrides[key] = cloneEntry(remoteEntry);
+      else if (baseEntry) localBaseOverrides[key] = cloneEntry(baseEntry);
+    } else {
+      localBaseOverrides[key] = mergedEntry;
+    }
     verifiedAgainstRemoteKeys.add(key);
     mergeCommonPrefixByKey.set(key, commonPrefix);
     const rIdx = (dl && dl.rowIndex) || computeConversationRowIndex(remoteBytes, this.configStore.tempDir);
     if (rIdx) remoteRowIndexByKey.set(key, rIdx);
-    if (normDir !== 'pull' && !effectivePushKeys.includes(key)) effectivePushKeys.push(key);
+    if (!isPullOnly(normDir) && !effectivePushKeys.includes(key)) effectivePushKeys.push(key);
     const viaTxt = (dl && dl.viaDelta) ? ` via ${fmtSize(dl.transferBytes)} delta` : '';
     this.log(`[Merge] "${title}": merged +${addedFromLocal} PC & +${addedFromRemote} ${remoteSide} messages${viaTxt} -> ${mRes.mergedSteps} total`);
     return { chatsChanged: true, mergedDelta: 1, pulledDelta: 0 };
@@ -1240,6 +1265,12 @@ class SyncEngine extends EventEmitter {
     }
 
     if (mRes.status === 'local_ahead') {
+      if (normDir === 'pull_new') {
+        if (baseEntry) localBaseOverrides[key] = cloneEntry(baseEntry);
+        else delete localBaseOverrides[key];
+        this.log(`[Keep] ${key}: local ahead by +${mRes.addedFromLocal} message(s) (waiting for manual Sync to push)`);
+        return { chatsChanged: false, mergedDelta: 0, pulledDelta: 0 };
+      }
       // If local wasn't modified since base (or user explicitly requested Pull), remote has FEWER steps
       // (e.g., reverted/compacted on the other device) — ALWAYS route through difference check!
       if (localUnmodifiedVsBase || normDir === 'pull') {
@@ -1354,7 +1385,7 @@ class SyncEngine extends EventEmitter {
     }
     if (choice === 'keep_local') {
       scanner.saveConflictBackup(key, remoteBytes, false, remoteDeviceName);
-      if (normDir === 'pull') {
+      if (isPullOnly(normDir)) {
         if (baseEntry) localBaseOverrides[key] = cloneEntry(baseEntry);
         else delete localBaseOverrides[key];
         return { chatsChanged: false, pulledDelta: 0 };
@@ -1396,6 +1427,21 @@ class SyncEngine extends EventEmitter {
         state.lastRemoteManifest = provider.lastRemoteManifest;
       }
     };
+
+    // Ultra-fast app-open pull short-circuit: remote HEAD SHA has not moved since last sync,
+    // so there is zero new remote content to pull — skip scanning local SQLite DBs!
+    const prevBaseCount = Object.keys(state.baseEntries || {}).length;
+    if (!dryRun && normDir === 'pull_new' && provider.usedFastPath && prevBaseCount > 0) {
+      return {
+        planJson: {
+          pushCount: 0, pullCount: 0, mergeCount: 0, deleteLocalCount: 0, deleteRemoteCount: 0,
+          conflictCount: 0, unchangedCount: prevBaseCount,
+          toPush: [], toPull: [], toMerge: [], toDeleteLocal: [], toDeleteRemote: [], conflicts: []
+        },
+        chatsChanged: false,
+        registryChanged: false
+      };
+    }
 
     let registryChanged = false;
 
@@ -1451,15 +1497,22 @@ class SyncEngine extends EventEmitter {
       return { planJson, chatsChanged: false, registryChanged };
     }
 
+    const deferredKeys = plan.deferredKeys || new Set();
+
     if (!plan.hasChanges()) {
       state.baseEntries = {};
       for (const [k, e] of Object.entries(remoteManifest.entries || {})) {
-        if (protectedKeys.has(k)) continue;
+        if (protectedKeys.has(k) || deferredKeys.has(k)) continue;
         if (e && !e.deleted) state.baseEntries[k] = cloneEntry(e);
       }
       for (const pk of protectedKeys) {
         if (prevBaseEntries[pk] && !prevBaseEntries[pk].deleted) {
           state.baseEntries[pk] = cloneEntry(prevBaseEntries[pk]);
+        }
+      }
+      for (const dk of deferredKeys) {
+        if (prevBaseEntries[dk] && !prevBaseEntries[dk].deleted) {
+          state.baseEntries[dk] = cloneEntry(prevBaseEntries[dk]);
         }
       }
       saveRemoteCache();
@@ -1591,7 +1644,7 @@ class SyncEngine extends EventEmitter {
         scanner.writePulledItem(key, remoteBytes, mtime);
         const mergedSum = exportSummariesJson(cfg.appDataDir, this.configStore.tempDir);
         const mergedHash = mergedSum ? computeSummariesContentHash(mergedSum) : '';
-        if (mergedSum && mergedHash && mergedHash !== remoteHash && normDir !== 'pull') {
+        if (mergedSum && mergedHash && mergedHash !== remoteHash && !isPullOnly(normDir)) {
           const entry = {
             key, sha256: sha256Buffer(mergedSum), contentHash: mergedHash,
             size: mergedSum.length, mtimeMs: Date.now(), deleted: false,
@@ -1601,7 +1654,7 @@ class SyncEngine extends EventEmitter {
           if (!effectivePushKeys.includes(key)) effectivePushKeys.push(key);
           actualMergedCount++;
         } else {
-          localBaseOverrides[key] = { ...remoteEntry, contentHash: mergedHash || remoteHash };
+          localBaseOverrides[key] = { ...remoteEntry, contentHash: remoteHash || mergedHash };
         }
         chatsChanged = true;
         continue;
@@ -1613,7 +1666,7 @@ class SyncEngine extends EventEmitter {
         if (added > 0) registryChanged = true;
         const mergedReg = exportProjectRegistryJson(cfg);
         const mergedHash = mergedReg ? computeProjectRegistryContentHash(mergedReg) : '';
-        if (mergedReg && mergedHash && mergedHash !== remoteHash && normDir !== 'pull') {
+        if (mergedReg && mergedHash && mergedHash !== remoteHash && !isPullOnly(normDir)) {
           const entry = {
             key, sha256: sha256Buffer(mergedReg), contentHash: mergedHash,
             size: mergedReg.length, mtimeMs: Date.now(), deleted: false,
@@ -1623,7 +1676,7 @@ class SyncEngine extends EventEmitter {
           if (!effectivePushKeys.includes(key)) effectivePushKeys.push(key);
           actualMergedCount++;
         } else {
-          localBaseOverrides[key] = { ...remoteEntry, contentHash: mergedHash || remoteHash };
+          localBaseOverrides[key] = { ...remoteEntry, contentHash: remoteHash || mergedHash };
         }
       }
     }
@@ -1836,7 +1889,7 @@ class SyncEngine extends EventEmitter {
 
     state.baseEntries = {};
     for (const [k, e] of Object.entries(nextManifest.entries)) {
-      if (protectedKeys.has(k)) continue;
+      if (protectedKeys.has(k) || deferredKeys.has(k)) continue;
       if (e && !e.deleted) state.baseEntries[k] = cloneEntry(e);
     }
     for (const [k, e] of Object.entries(localBaseOverrides)) {
@@ -1845,6 +1898,11 @@ class SyncEngine extends EventEmitter {
     for (const pk of protectedKeys) {
       if (prevBaseEntries[pk] && !prevBaseEntries[pk].deleted) {
         state.baseEntries[pk] = cloneEntry(prevBaseEntries[pk]);
+      }
+    }
+    for (const dk of deferredKeys) {
+      if (prevBaseEntries[dk] && !prevBaseEntries[dk].deleted) {
+        state.baseEntries[dk] = cloneEntry(prevBaseEntries[dk]);
       }
     }
     saveRemoteCache();

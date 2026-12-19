@@ -134,9 +134,13 @@ public final class SyncManager {
     private volatile FileObserver convObserver;
     private volatile DatagramSocket lanNotifySocket;
     private volatile Thread lanNotifyThread;
+    private static final long APP_OPEN_PULL_COOLDOWN_MS = 25_000L;
     private volatile int watchBusyRetries = 0;
     private volatile long lastSyncFinishMs = 0L;
+    private volatile long lastAppOpenPullMs = 0L;
     private volatile long watchIgnoreUntilMs = 0L;
+    private volatile boolean activeSyncIsAuto = false;
+    private volatile String activeSyncDirection = SyncPlanner.DIR_BIDIRECTIONAL;
     private volatile EventListener listener;
 
     private volatile String currentPhase = "idle";
@@ -243,6 +247,8 @@ public final class SyncManager {
         try {
             o.put("ok", true);
             o.put("running", running.get());
+            o.put("isAuto", activeSyncIsAuto);
+            o.put("direction", activeSyncDirection);
             o.put("phase", currentPhase);
             o.put("progressCurrent", progressCurrent);
             o.put("progressTotal", progressTotal);
@@ -314,6 +320,36 @@ public final class SyncManager {
         return false;
     }
 
+    /**
+     * Checks remote on app open and pulls ONLY if there are new remote chats/files.
+     * Never pushes local edits and never overwrites unpushed local changes.
+     */
+    public void triggerAppOpenPullAsync() {
+        try {
+            if (running.get()) return;
+            long now = System.currentTimeMillis();
+            if (lastAppOpenPullMs > 0L && (now - lastAppOpenPullMs) < APP_OPEN_PULL_COOLDOWN_MS) return;
+            if (lastSyncFinishMs > 0L && (now - lastSyncFinishMs) < APP_OPEN_PULL_COOLDOWN_MS) return;
+            SyncConfig cfg = SyncConfig.load(appContext);
+            if (!cfg.hasGlobalStoreConfigured() && !hasAnyDedicatedProjects(cfg)) return;
+            if (!SyncConfig.PROVIDER_FILE.equals(cfg.provider) && !isNetworkConnected()) return;
+            lastAppOpenPullMs = now;
+            worker.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (running.get()) return;
+                        runSyncInternal(SyncPlanner.DIR_PULL_NEW, false, true, false, null, false);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "App-open pull error: " + t.getMessage());
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "triggerAppOpenPullAsync failed: " + t.getMessage());
+        }
+    }
+
     /** Shared background auto-sync entrypoint invoked by both in-process timer and Android JobScheduler. */
     public void runBackgroundAutoSyncBlocking() {
         try {
@@ -324,7 +360,7 @@ public final class SyncManager {
                 return;
             }
             if (!running.get()) {
-                runSyncInternal(SyncPlanner.DIR_BIDIRECTIONAL, false, true, false, null, false);
+                runSyncInternal(SyncPlanner.DIR_PULL_NEW, false, true, false, null, false);
             }
         } catch (Throwable t) {
             Log.w(TAG, "Auto-sync cycle error: " + t.getMessage());
@@ -440,43 +476,12 @@ public final class SyncManager {
     }
 
     private synchronized void scheduleWatchTrigger(final File convDir, final long delayMs) {
+        // Push is strictly manual (triggered only when user presses Sync), so local
+        // conversation writes never auto-push in the background.
         if (watchSyncTask != null) {
             watchSyncTask.cancel(false);
             watchSyncTask = null;
         }
-        watchSyncTask = scheduler.schedule(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    if (running.get()) return;
-                    SyncConfig latest = SyncConfig.load(appContext);
-                    if (!latest.watchSyncEnabled || !latest.syncChats) return;
-                    if (!SyncConfig.PROVIDER_FILE.equals(latest.provider) && !isNetworkConnected()) return;
-
-                    boolean walHot = false;
-                    File[] kids = convDir.listFiles();
-                    long now = System.currentTimeMillis();
-                    if (kids != null) {
-                        for (File f : kids) {
-                            if (f.getName().endsWith("-wal") && f.length() > 0 && (now - f.lastModified()) < 3000L) {
-                                walHot = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (walHot && watchBusyRetries < 3) {
-                        watchBusyRetries++;
-                        scheduleWatchTrigger(convDir, 5000L);
-                        return;
-                    }
-                    watchBusyRetries = 0;
-                    appendLog("[Watch] Chat activity settled — syncing delta...");
-                    runSyncInternal(SyncPlanner.DIR_BIDIRECTIONAL, false, true, false, null, true);
-                } catch (Throwable t) {
-                    Log.w(TAG, "Watch-sync error: " + t.getMessage());
-                }
-            }
-        }, delayMs, TimeUnit.MILLISECONDS);
     }
 
     public synchronized void stopWatchSync() {
@@ -548,10 +553,10 @@ public final class SyncManager {
                     if (!cfg.lanSyncEnabled || !cfg.hasLanPeerConfigured() || !isOnWifi()) return;
                     if ("project".equals(scope) && projectName != null && !projectName.isEmpty() && cfg.lanSyncProjects) {
                         appendLog("[LAN Live] " + peerName + " updated " + projectName + " — pulling over Wi-Fi...");
-                        runSyncInternal(SyncPlanner.DIR_BIDIRECTIONAL, false, true, false, projectName, false);
+                        runSyncInternal(SyncPlanner.DIR_PULL_NEW, false, true, false, projectName, false);
                     } else if (cfg.syncChats) {
                         appendLog("[LAN Live] " + peerName + " updated chats — pulling over Wi-Fi...");
-                        runSyncInternal(SyncPlanner.DIR_BIDIRECTIONAL, false, true, false, null, true);
+                        runSyncInternal(SyncPlanner.DIR_PULL_NEW, false, true, false, null, true);
                     }
                 } catch (Throwable ignored) {
                 }
@@ -1181,6 +1186,8 @@ public final class SyncManager {
         }
         cancelRequested.set(false);
         String normDir = SyncPlanner.normalizeDirection(direction);
+        this.activeSyncIsAuto = isAuto;
+        this.activeSyncDirection = normDir;
         SyncConfig cfg = SyncConfig.load(appContext);
         SyncManifest.LocalState state = SyncManifest.LocalState.load(stateFile);
         LocalSyncScanner scanner = createScanner();
@@ -1289,6 +1296,9 @@ public final class SyncManager {
                 }
 
                 String projDirMode = effectiveProjectDirection(normDir, proj.syncDirection);
+                if (projDirMode == null) {
+                    continue;
+                }
                 SyncManifest.ProjectState pState = state.getOrCreateProjectState(proj.name);
                 JSONObject pRes = null;
 
@@ -1389,7 +1399,11 @@ public final class SyncManager {
 
             res.put("ok", allOk);
             res.put("dryRun", dryRun);
+            res.put("isAuto", isAuto);
             res.put("direction", normDir);
+            res.put("pushed", aggPush);
+            res.put("pulled", aggPull);
+            res.put("merged", aggMerge);
             res.put("provider", cfg.provider);
             res.put("chatsChanged", chatsChanged);
             res.put("projectResults", projectResults);
@@ -1414,6 +1428,8 @@ public final class SyncManager {
             }
             putError(res, errMsg);
             try {
+                res.put("isAuto", isAuto);
+                res.put("direction", normDir);
                 if (wasCancelled) res.put("cancelled", true);
             } catch (Exception ignored) {
             }
@@ -1425,6 +1441,8 @@ public final class SyncManager {
             activeConflict = null;
             cancelRequested.set(false);
             lastSyncFinishMs = System.currentTimeMillis();
+            activeSyncIsAuto = false;
+            activeSyncDirection = SyncPlanner.DIR_BIDIRECTIONAL;
             running.set(false);
             if (!dryRun) {
                 emitEvent("sync_complete", res);
@@ -1455,6 +1473,10 @@ public final class SyncManager {
     }
 
     private static String effectiveProjectDirection(String globalDir, String projDir) {
+        if (SyncPlanner.DIR_PULL_NEW.equals(globalDir)) {
+            if ("push_only".equalsIgnoreCase(projDir)) return null;
+            return SyncPlanner.DIR_PULL_NEW;
+        }
         if (SyncPlanner.DIR_PUSH.equals(globalDir) || SyncPlanner.DIR_PULL.equals(globalDir)) return globalDir;
         if ("pull_only".equalsIgnoreCase(projDir)) return SyncPlanner.DIR_PULL;
         if ("push_only".equalsIgnoreCase(projDir)) return SyncPlanner.DIR_PUSH;
@@ -1628,7 +1650,7 @@ public final class SyncManager {
 
         if ("keep_local".equals(choice)) {
             scanner.saveConflictBackup(key, remoteBytes, false, remoteDeviceName, cfg);
-            if (SyncPlanner.DIR_PULL.equals(normDir)) {
+            if (SyncPlanner.isPullOnly(normDir)) {
                 if (baseEntry != null) localBaseOverrides.put(key, baseEntry.copy());
                 else localBaseOverrides.remove(key);
                 appendLog("[Chat] \"" + title + "\": kept Android version (" + localSteps + " steps); ignored " + remoteSide + " pull");
@@ -1721,13 +1743,18 @@ public final class SyncManager {
                     customEntry.battleCount = cRes.digest.battleCount;
                 }
                 localItems.put(key, new LocalSyncScanner.LocalItem(customEntry, null, cRes.mergedBytes));
-                localBaseOverrides.put(key, customEntry);
+                if (SyncPlanner.isPullOnly(normDir)) {
+                    if (remoteEntry != null) localBaseOverrides.put(key, remoteEntry.copy());
+                    else if (baseEntry != null) localBaseOverrides.put(key, baseEntry.copy());
+                } else {
+                    localBaseOverrides.put(key, customEntry);
+                }
                 verifiedAgainstRemoteKeys.add(key);
                 if (cRes.mergedSteps >= remoteSteps) mergeCommonPrefixByKey.put(key, commonPrefix);
                 SqliteSyncHelper.ConversationRowIndex rIdx = (dl != null && dl.rowIndex != null)
                         ? dl.rowIndex : SqliteSyncHelper.computeConversationRowIndex(remoteBytes, tempDir);
                 if (rIdx != null) remoteRowIndexByKey.put(key, rIdx);
-                if (!SyncPlanner.DIR_PULL.equals(normDir) && !effectivePushKeys.contains(key)) {
+                if (!SyncPlanner.isPullOnly(normDir) && !effectivePushKeys.contains(key)) {
                     effectivePushKeys.add(key);
                 }
                 appendLog("[Conflict] \"" + title + "\": kept selected messages (+" + cRes.selectedLocalCount
@@ -1765,13 +1792,18 @@ public final class SyncManager {
             mergedEntry.battleCount = md.battleCount;
         }
         localItems.put(key, new LocalSyncScanner.LocalItem(mergedEntry, null, mRes.mergedBytes));
-        localBaseOverrides.put(key, mergedEntry);
+        if (SyncPlanner.isPullOnly(normDir)) {
+            if (remoteEntry != null) localBaseOverrides.put(key, remoteEntry.copy());
+            else if (baseEntry != null) localBaseOverrides.put(key, baseEntry.copy());
+        } else {
+            localBaseOverrides.put(key, mergedEntry);
+        }
         verifiedAgainstRemoteKeys.add(key);
         mergeCommonPrefixByKey.put(key, commonPrefix);
         SqliteSyncHelper.ConversationRowIndex rIdx = (dl != null && dl.rowIndex != null)
                 ? dl.rowIndex : SqliteSyncHelper.computeConversationRowIndex(remoteBytes, tempDir);
         if (rIdx != null) remoteRowIndexByKey.put(key, rIdx);
-        if (!SyncPlanner.DIR_PULL.equals(normDir) && !effectivePushKeys.contains(key)) {
+        if (!SyncPlanner.isPullOnly(normDir) && !effectivePushKeys.contains(key)) {
             effectivePushKeys.add(key);
         }
         String viaTxt = (dl != null && dl.viaDelta) ? (" via " + SyncHttp.formatBytes(dl.transferBytes) + " delta") : "";
@@ -1871,6 +1903,12 @@ public final class SyncManager {
         }
 
         if ("local_ahead".equals(mRes.status)) {
+            if (SyncPlanner.DIR_PULL_NEW.equals(normDir)) {
+                if (baseEntry != null) localBaseOverrides.put(key, baseEntry.copy());
+                else localBaseOverrides.remove(key);
+                appendLog("[Keep] " + key + ": Android ahead by +" + mRes.addedFromLocal + " message(s) (waiting for manual Sync to push)");
+                return new ConflictApplyResult(false, 0, 0);
+            }
             if (localUnmodifiedVsBase || SyncPlanner.DIR_PULL.equals(normDir)) {
                 return resolveChatDifference(
                         cfg, scanner, key, localBefore, remoteEntry, remoteBytes, baseEntry, remoteManifest,
@@ -2002,7 +2040,7 @@ public final class SyncManager {
         }
         if ("keep_local".equals(choice)) {
             scanner.saveConflictBackup(key, remoteBytes, false, remoteDeviceName, cfg);
-            if (SyncPlanner.DIR_PULL.equals(normDir)) {
+            if (SyncPlanner.isPullOnly(normDir)) {
                 if (baseEntry != null) localBaseOverrides.put(key, baseEntry.copy());
                 else localBaseOverrides.remove(key);
                 return new ConflictApplyResult(false, 0, 0);
@@ -2049,6 +2087,17 @@ public final class SyncManager {
                     state.lastRemoteHeadSha, state.lastRemoteManifest);
         } else {
             remoteManifest = provider.fetchRemoteManifest();
+        }
+
+        // Ultra-fast app-open pull short-circuit: remote HEAD SHA has not moved since last sync,
+        // so there is zero new remote content to pull — skip scanning all local SQLite DBs!
+        if (!dryRun && SyncPlanner.DIR_PULL_NEW.equals(normDir)
+                && provider instanceof GitHubSyncProvider
+                && ((GitHubSyncProvider) provider).didUseFastPath()
+                && !state.baseEntries.isEmpty()) {
+            SyncPlanner.Plan emptyPlan = new SyncPlanner.Plan();
+            emptyPlan.unchangedCount = state.baseEntries.size();
+            return new GlobalPhaseResult(emptyPlan, false, false, "Up to date", 0, 0, 0);
         }
 
         boolean registryChanged = false;
@@ -2103,12 +2152,16 @@ public final class SyncManager {
         if (!plan.hasChanges()) {
             state.baseEntries.clear();
             for (Map.Entry<String, SyncManifest.Entry> e : remoteManifest.entries.entrySet()) {
-                if (protectedKeys.contains(e.getKey())) continue;
+                if (protectedKeys.contains(e.getKey()) || plan.deferredKeys.contains(e.getKey())) continue;
                 if (!e.getValue().deleted) state.baseEntries.put(e.getKey(), e.getValue().copy());
             }
             for (String pk : protectedKeys) {
                 SyncManifest.Entry prev = prevBaseEntries.get(pk);
                 if (prev != null && !prev.deleted) state.baseEntries.put(pk, prev.copy());
+            }
+            for (String dk : plan.deferredKeys) {
+                SyncManifest.Entry prev = prevBaseEntries.get(dk);
+                if (prev != null && !prev.deleted) state.baseEntries.put(dk, prev.copy());
             }
             if (provider instanceof GitHubSyncProvider) {
                 GitHubSyncProvider gp = (GitHubSyncProvider) provider;
@@ -2265,7 +2318,7 @@ public final class SyncManager {
                 byte[] mergedSum = SqliteSyncHelper.exportSummariesJson(runtimePaths.getAppDataDir(), tempDir);
                 String mergedHash = mergedSum != null ? SqliteSyncHelper.computeSummariesContentHash(mergedSum) : "";
                 if (mergedSum != null && !mergedHash.isEmpty() && !mergedHash.equals(remoteHash)
-                        && !SyncPlanner.DIR_PULL.equals(normDir)) {
+                        && !SyncPlanner.isPullOnly(normDir)) {
                     String hash = Sha256.of(new ByteArrayInputStream(mergedSum));
                     SyncManifest.Entry sumEntry = new SyncManifest.Entry(
                             key, hash, mergedSum.length, System.currentTimeMillis(),
@@ -2275,7 +2328,7 @@ public final class SyncManager {
                     actualMergedCount++;
                 } else if (remoteEntry != null) {
                     SyncManifest.Entry ov = remoteEntry.copy();
-                    ov.contentHash = !mergedHash.isEmpty() ? mergedHash : remoteHash;
+                    ov.contentHash = (!remoteHash.isEmpty()) ? remoteHash : mergedHash;
                     localBaseOverrides.put(key, ov);
                 }
                 chatsChanged = true;
@@ -2290,7 +2343,7 @@ public final class SyncManager {
                 byte[] mergedReg = LocalSyncScanner.exportProjectRegistryJson(cfg);
                 String mergedHash = mergedReg != null ? SyncPathRules.computeProjectRegistryContentHash(mergedReg) : "";
                 if (mergedReg != null && !mergedHash.isEmpty() && !mergedHash.equals(remoteHash)
-                        && !SyncPlanner.DIR_PULL.equals(normDir)) {
+                        && !SyncPlanner.isPullOnly(normDir)) {
                     String hash = Sha256.of(new ByteArrayInputStream(mergedReg));
                     SyncManifest.Entry regEntry = new SyncManifest.Entry(
                             key, hash, mergedReg.length, System.currentTimeMillis(),
@@ -2300,7 +2353,7 @@ public final class SyncManager {
                     actualMergedCount++;
                 } else if (remoteEntry != null) {
                     SyncManifest.Entry ov = remoteEntry.copy();
-                    ov.contentHash = !mergedHash.isEmpty() ? mergedHash : remoteHash;
+                    ov.contentHash = (!remoteHash.isEmpty()) ? remoteHash : mergedHash;
                     localBaseOverrides.put(key, ov);
                 }
             }
@@ -2521,7 +2574,7 @@ public final class SyncManager {
 
         state.baseEntries.clear();
         for (Map.Entry<String, SyncManifest.Entry> e : nextManifest.entries.entrySet()) {
-            if (protectedKeys.contains(e.getKey())) continue;
+            if (protectedKeys.contains(e.getKey()) || plan.deferredKeys.contains(e.getKey())) continue;
             if (!e.getValue().deleted) {
                 state.baseEntries.put(e.getKey(), e.getValue().copy());
             }
@@ -2535,6 +2588,12 @@ public final class SyncManager {
             SyncManifest.Entry prev = prevBaseEntries.get(pk);
             if (prev != null && !prev.deleted) {
                 state.baseEntries.put(pk, prev.copy());
+            }
+        }
+        for (String dk : plan.deferredKeys) {
+            SyncManifest.Entry prev = prevBaseEntries.get(dk);
+            if (prev != null && !prev.deleted) {
+                state.baseEntries.put(dk, prev.copy());
             }
         }
         if (provider instanceof GitHubSyncProvider) {
@@ -2911,6 +2970,8 @@ public final class SyncManager {
             ev.put("current", cur);
             ev.put("total", tot);
             ev.put("running", running.get());
+            ev.put("isAuto", activeSyncIsAuto);
+            ev.put("direction", activeSyncDirection);
             if (direction != null && fileName != null) {
                 JSONObject f = new JSONObject();
                 f.put("direction", direction);

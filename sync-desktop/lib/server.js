@@ -220,6 +220,11 @@ function startWebUiServer(engine, { port = 45170, open = true } = {}) {
         return;
       }
 
+      if (req.method === 'POST' && pathname === '/api/sync/check-pull') {
+        sendJson(res, 200, engine.triggerAppOpenPull());
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/conflict/resolve') {
         const body = await readJsonBody(req);
         const result = engine.resolveConflict(body.conflictId || '', {

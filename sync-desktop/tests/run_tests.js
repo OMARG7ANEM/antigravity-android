@@ -3394,6 +3394,168 @@ async function run() {
     }
   });
 
+  await test('29. Smart Pull-on-App-Open (pull_new) & Manual-Only Push Invariants', async () => {
+    const sqlite = require('node:sqlite');
+    const sqliteHelper = require('../lib/sqlite-helper');
+    const { ConfigStore } = require('../lib/config');
+    const root = mkTempDir('pull-new-test');
+    try {
+      // 1. Planner unit checks for pull_new
+      const base = {
+        'files/p/unchanged-rem.txt': { key: 'files/p/unchanged-rem.txt', sha256: 's1', size: 10, mtimeMs: 1000, category: 'files' },
+        'files/p/both-edited.txt': { key: 'files/p/both-edited.txt', sha256: 'b1', size: 10, mtimeMs: 1000, category: 'files' },
+        'files/p/rem-updated.txt': { key: 'files/p/rem-updated.txt', sha256: 'r1', size: 10, mtimeMs: 1000, category: 'files' },
+        'files/p/rem-deleted-clean.txt': { key: 'files/p/rem-deleted-clean.txt', sha256: 'd1', size: 10, mtimeMs: 1000, category: 'files' },
+        'files/p/rem-deleted-dirty.txt': { key: 'files/p/rem-deleted-dirty.txt', sha256: 'd2', size: 10, mtimeMs: 1000, category: 'files' },
+        'chats/conversations/c1.db': { key: 'chats/conversations/c1.db', sha256: 'c1b', contentHash: 'ch1', stepCount: 3, size: 100, mtimeMs: 1000, category: 'chats' }
+      };
+      const local = {
+        'files/p/unchanged-rem.txt': { key: 'files/p/unchanged-rem.txt', sha256: 's2-local', size: 12, mtimeMs: 2000, category: 'files' },
+        'files/p/local-only.txt': { key: 'files/p/local-only.txt', sha256: 'loc1', size: 8, mtimeMs: 2000, category: 'files' },
+        'files/p/both-edited.txt': { key: 'files/p/both-edited.txt', sha256: 'b2-local', size: 12, mtimeMs: 2000, category: 'files' },
+        'files/p/rem-updated.txt': { key: 'files/p/rem-updated.txt', sha256: 'r1', size: 10, mtimeMs: 1000, category: 'files' },
+        'files/p/rem-deleted-clean.txt': { key: 'files/p/rem-deleted-clean.txt', sha256: 'd1', size: 10, mtimeMs: 1000, category: 'files' },
+        'files/p/rem-deleted-dirty.txt': { key: 'files/p/rem-deleted-dirty.txt', sha256: 'd2-edited', size: 14, mtimeMs: 2000, category: 'files' },
+        'chats/conversations/c1.db': { key: 'chats/conversations/c1.db', sha256: 'c1l', contentHash: 'ch1-l', stepCount: 4, size: 110, mtimeMs: 2000, category: 'chats' }
+      };
+      const remote = {
+        'files/p/unchanged-rem.txt': { key: 'files/p/unchanged-rem.txt', sha256: 's1', size: 10, mtimeMs: 1000, category: 'files' },
+        'files/p/both-edited.txt': { key: 'files/p/both-edited.txt', sha256: 'b3-rem', size: 15, mtimeMs: 2500, category: 'files' },
+        'files/p/rem-updated.txt': { key: 'files/p/rem-updated.txt', sha256: 'r2-rem', size: 14, mtimeMs: 2500, category: 'files' },
+        'files/p/rem-new.txt': { key: 'files/p/rem-new.txt', sha256: 'rn1', size: 20, mtimeMs: 2500, category: 'files' },
+        'files/p/rem-deleted-clean.txt': { key: 'files/p/rem-deleted-clean.txt', sha256: '', size: 0, mtimeMs: 2500, deleted: true, category: 'files' },
+        'files/p/rem-deleted-dirty.txt': { key: 'files/p/rem-deleted-dirty.txt', sha256: '', size: 0, mtimeMs: 2500, deleted: true, category: 'files' },
+        'chats/conversations/c1.db': { key: 'chats/conversations/c1.db', sha256: 'c1r', contentHash: 'ch1-r', stepCount: 4, size: 115, mtimeMs: 2500, category: 'chats' }
+      };
+      const pCfg = { syncChats: true, syncFiles: true, conflictPolicy: 'newest', propagateDeletes: true, propagateChatDeletes: false };
+      const pPlan = planSync(base, local, remote, pCfg, 'pull_new');
+      assert.equal(pPlan.pushCount, 0, 'pull_new must NEVER schedule pushes');
+      assert.equal(pPlan.deleteRemoteCount, 0, 'pull_new must NEVER delete remote files');
+      assert.deepEqual(pPlan.toPull.sort(), ['files/p/rem-new.txt', 'files/p/rem-updated.txt']);
+      assert.deepEqual(pPlan.toMerge, ['chats/conversations/c1.db']);
+      assert.deepEqual(pPlan.toDeleteLocal, ['files/p/rem-deleted-clean.txt'], 'Only clean remotely-deleted files may be removed locally');
+      assert.equal(pPlan.deferredKeys.has('files/p/both-edited.txt'), true, 'Both-sides edited non-chat file must be deferred without clobbering');
+
+      // 2. End-to-end 2-device pull_new + manual Sync flow
+      function makeConv(filePath, count) {
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        const db = new sqlite.DatabaseSync(filePath);
+        db.exec(`
+          CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
+          CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, has_subtrajectory INTEGER, metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB, step_payload BLOB, step_format INTEGER);
+          CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);
+          CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+          CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
+          CREATE TABLE battle_mode_infos (idx INTEGER PRIMARY KEY, data BLOB);
+        `);
+        db.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 1, 1)').run('t1', 'c1');
+        const ins = db.prepare('INSERT INTO steps VALUES (?, 14, 3, 0, ?, NULL, NULL, NULL, NULL, ?, 1)');
+        for (let i = 0; i < count; i++) {
+          const tsBuf = Buffer.from([0x08, (10 + i) & 0x7f]);
+          const uBuf = Buffer.from('step-u-' + i, 'utf8');
+          const meta = Buffer.concat([Buffer.from([0x0a, tsBuf.length]), tsBuf, Buffer.from([0x62, uBuf.length]), uBuf]);
+          ins.run(i, meta, Buffer.from('body-' + i));
+        }
+        db.close();
+      }
+
+      const sharedDir = path.join(root, 'shared');
+      const devAApp = path.join(root, 'a-app');
+      const devAHome = path.join(root, 'a-home');
+      const devAProj = path.join(root, 'a-proj');
+      const devBApp = path.join(root, 'b-app');
+      const devBHome = path.join(root, 'b-home');
+      const devBProj = path.join(root, 'b-proj');
+      for (const d of [sharedDir, path.join(devAApp, 'conversations'), path.join(devBApp, 'conversations'), path.join(devAProj, 'demo'), path.join(devBProj, 'demo')]) {
+        fs.mkdirSync(d, { recursive: true });
+      }
+
+      makeConv(path.join(devAApp, 'conversations', 'chat-a.db'), 3);
+      makeConv(path.join(devAApp, 'conversations', 'chat-c.db'), 2);
+      fs.writeFileSync(path.join(devAProj, 'demo', 'notes.txt'), 'v1');
+      fs.writeFileSync(path.join(devAProj, 'demo', 'shared.txt'), 'base');
+
+      const setupDev = (home, app, proj, id, name) => {
+        const cs = new ConfigStore(home);
+        const c = cs.loadConfig();
+        c.deviceId = id;
+        c.deviceName = name;
+        c.provider = 'file';
+        c.fileSyncDir = sharedDir;
+        c.appDataDir = app;
+        c.defaultProjectsDir = proj;
+        c.includeDefaultProjects = true;
+        c.syncChats = true;
+        c.syncFiles = true;
+        c.autoDiscoverGitRepos = false;
+        c.conflictPolicy = 'newest';
+        c.chatConflictMode = 'auto_merge';
+        cs.saveConfig(c);
+        return new SyncEngine(home);
+      };
+
+      const engA = setupDev(devAHome, devAApp, devAProj, 'laptop-a', 'PC');
+      const engB = setupDev(devBHome, devBApp, devBProj, 'android-b', 'Android');
+
+      // Initial manual Sync from A -> B
+      assert.equal((await engA.runSync({ direction: 'bidirectional' })).ok, true);
+      assert.equal((await engB.runSync({ direction: 'bidirectional' })).ok, true);
+
+      // Device B edits locally (chat-a +2 steps, notes.txt edited, new-local.txt created)
+      makeConv(path.join(devBApp, 'conversations', 'chat-a.db'), 5);
+      fs.writeFileSync(path.join(devBProj, 'demo', 'notes.txt'), 'local-edit');
+      fs.writeFileSync(path.join(devBProj, 'demo', 'new-local.txt'), 'unpushed');
+
+      // App-open pull_new on B when remote is unchanged -> MUST push 0, pull 0, keep all local edits!
+      const pull1 = await engB.runSync({ direction: 'pull_new', isAuto: true, interactive: false });
+      assert.equal(pull1.ok, true);
+      assert.equal(pull1.isAuto, true);
+      assert.equal(pull1.direction, 'pull_new');
+      assert.equal(pull1.pushed, 0, 'pull_new must NEVER push local edits');
+      assert.equal(pull1.pulled, 0);
+      assert.equal(fs.readFileSync(path.join(devBProj, 'demo', 'notes.txt'), 'utf8'), 'local-edit');
+      assert.equal(fs.readFileSync(path.join(devBProj, 'demo', 'new-local.txt'), 'utf8'), 'unpushed');
+      assert.equal(sqliteHelper.computeConversationDigest(fs.readFileSync(path.join(devBApp, 'conversations', 'chat-a.db')), path.join(root, 't1')).stepCount, 5);
+
+      // Cooldown check on triggerAppOpenPull()
+      const cool = engB.triggerAppOpenPull();
+      assert.equal(cool.ok, true);
+      assert.equal(cool.started, false, 'Immediate triggerAppOpenPull after sync must respect cooldown');
+
+      // Device A pushes new chat-b, extends chat-c to 4 steps, and edits shared.txt while B also edits shared.txt
+      makeConv(path.join(devAApp, 'conversations', 'chat-b.db'), 4);
+      makeConv(path.join(devAApp, 'conversations', 'chat-c.db'), 4);
+      fs.writeFileSync(path.join(devAProj, 'demo', 'shared.txt'), 'remote-v2');
+      fs.writeFileSync(path.join(devBProj, 'demo', 'shared.txt'), 'local-v2');
+      assert.equal((await engA.runSync({ direction: 'bidirectional' })).ok, true);
+
+      // App-open pull_new on B -> pulls chat-b & chat-c, NEVER pushes B's edits, NEVER clobbers B's shared.txt!
+      const pull2 = await engB.runSync({ direction: 'pull_new', isAuto: true, interactive: false });
+      assert.equal(pull2.ok, true);
+      assert.equal(pull2.pushed, 0, 'pull_new must NEVER push even while pulling remote updates');
+      assert.ok(pull2.pulled >= 2, 'pull_new must pull new remote chat-b and updated chat-c');
+      assert.equal(fs.existsSync(path.join(devBApp, 'conversations', 'chat-b.db')), true);
+      assert.equal(sqliteHelper.computeConversationDigest(fs.readFileSync(path.join(devBApp, 'conversations', 'chat-c.db')), path.join(root, 't2')).stepCount, 4);
+      assert.equal(fs.readFileSync(path.join(devBProj, 'demo', 'shared.txt'), 'utf8'), 'local-v2', 'Both-sides edited shared.txt must stay intact on B during pull_new');
+      assert.equal(fs.readFileSync(path.join(devBProj, 'demo', 'notes.txt'), 'utf8'), 'local-edit');
+
+      // Now user explicitly presses Sync (manual bidirectional) on B -> pushes B's edits cleanly!
+      const manB = await engB.runSync({ direction: 'bidirectional', isAuto: false, interactive: false });
+      assert.equal(manB.ok, true);
+      assert.equal(manB.isAuto, false);
+      assert.ok(manB.pushed >= 2, 'Manual Sync must now push chat-a, notes.txt, new-local.txt');
+      // Sync A to verify A receives B's manual pushes
+      const manA = await engA.runSync({ direction: 'bidirectional', isAuto: false, interactive: false });
+      assert.equal(manA.ok, true);
+      assert.equal(fs.readFileSync(path.join(devAProj, 'demo', 'new-local.txt'), 'utf8'), 'unpushed');
+      assert.equal(fs.readFileSync(path.join(devAProj, 'demo', 'notes.txt'), 'utf8'), 'local-edit');
+      assert.equal(sqliteHelper.computeConversationDigest(fs.readFileSync(path.join(devAApp, 'conversations', 'chat-a.db')), path.join(root, 't3')).stepCount, 5);
+    } finally {
+      try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+    }
+  });
+
   console.log(`\nResults: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

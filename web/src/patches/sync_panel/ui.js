@@ -26,11 +26,39 @@ var state = {
   logLines: [],
   themeChoice: 'system',
   conflictData: null,
-  conflictMode: 'merge_both'
+  conflictMode: 'merge_both',
+  fabPct: null,
+  fabDir: '',
+  fabFlashText: '',
+  lastProgress: null,
+  bannerAllowed: false,
+  toastDismissed: false
 };
 
 var els = {};
 var busyWatchdog = null;
+var fabFlashTimer = null;
+
+function allowBannerForUserAction() {
+  state.bannerAllowed = true;
+  state.toastDismissed = false;
+}
+
+function flashFab(text, ms) {
+  if (fabFlashTimer) {
+    window.clearTimeout(fabFlashTimer);
+    fabFlashTimer = null;
+  }
+  state.fabFlashText = text || '';
+  updateFabState();
+  if (state.fabFlashText) {
+    fabFlashTimer = window.setTimeout(function () {
+      fabFlashTimer = null;
+      state.fabFlashText = '';
+      updateFabState();
+    }, ms || 3500);
+  }
+}
 
 function stopBusyWatchdog() {
   if (busyWatchdog) {
@@ -41,14 +69,24 @@ function stopBusyWatchdog() {
 
 function reconcileIdleBanner(stRes) {
   if (!stRes || !stRes.ok || stRes.running) return;
+  state.fabPct = null;
+  state.fabDir = '';
+  state.lastProgress = null;
+  updateFabState();
   if (els.banner && els.banner.classList.contains('show') && els.banner.classList.contains('info')) {
-    if (stRes.lastError) {
-      setBanner('err', esc(stRes.lastSummary || stRes.lastError));
-    } else if (stRes.lastSummary) {
-      setBanner('ok', '✓ ' + esc(stRes.lastSummary));
+    if (state.open && !state.toastDismissed) {
+      if (stRes.lastError) {
+        setBanner('err', esc(stRes.lastSummary || stRes.lastError));
+      } else if (stRes.lastSummary) {
+        setBanner('ok', '✓ ' + esc(stRes.lastSummary));
+      } else {
+        setBanner('', '');
+      }
     } else {
       setBanner('', '');
     }
+    state.bannerAllowed = false;
+    state.toastDismissed = false;
   }
 }
 
@@ -132,33 +170,45 @@ function applyTheme(choice) {
   }
 }
 
-function setFileProgress(file) {
-  var boxes = [
-    { box: els.toastFileBox, name: els.toastFileName, stat: els.toastFileStat, fill: els.toastFileFill },
-    { box: els.txFileBox, name: els.txFileName, stat: els.txFileStat, fill: els.txFileFill }
-  ];
-  for (var i = 0; i < boxes.length; i++) {
-    var item = boxes[i];
-    if (!item.box) continue;
-    if (!file || !file.name) {
-      item.box.className = 'ags-file-prog';
-      continue;
-    }
-    var isPull = file.direction === 'pull';
-    item.box.className = 'ags-file-prog show';
-    var partSuffix = file.partLabel ? (' [' + file.partLabel + ']') : '';
-    if (item.name) item.name.textContent = (isPull ? '↓ ' : '↑ ') + file.name + partSuffix;
-    var pct = Math.max(0, Math.min(100, Number(file.pct || 0)));
-    if (item.stat) {
-      item.stat.textContent = file.total > 0
-        ? (fmtBytes(file.loaded) + ' / ' + fmtBytes(file.total) + ' (' + pct + '%)')
-        : (pct + '%');
-    }
-    if (item.fill) {
-      item.fill.style.width = pct + '%';
-      item.fill.parentElement.className = 'ags-progress ' + (isPull ? '' : 'ok');
-    }
+function setFileProgressBox(item, file) {
+  if (!item || !item.box) return;
+  if (!file || !file.name) {
+    item.box.className = 'ags-file-prog';
+    return;
   }
+  var isPull = file.direction === 'pull';
+  item.box.className = 'ags-file-prog show';
+  var partSuffix = file.partLabel ? (' [' + file.partLabel + ']') : '';
+  if (item.name) item.name.textContent = (isPull ? '↓ ' : '↑ ') + file.name + partSuffix;
+  var pct = Math.max(0, Math.min(100, Number(file.pct || 0)));
+  if (item.stat) {
+    item.stat.textContent = file.total > 0
+      ? (fmtBytes(file.loaded) + ' / ' + fmtBytes(file.total) + ' (' + pct + '%)')
+      : (pct + '%');
+  }
+  if (item.fill) {
+    item.fill.style.width = pct + '%';
+    item.fill.parentElement.className = 'ags-progress ' + (isPull ? '' : 'ok');
+  }
+}
+
+function setFileProgress(file) {
+  setFileProgressBox({ box: els.toastFileBox, name: els.toastFileName, stat: els.toastFileStat, fill: els.toastFileFill }, file);
+  setFileProgressBox({ box: els.txFileBox, name: els.txFileName, stat: els.txFileStat, fill: els.txFileFill }, file);
+}
+
+function updateTransfersProgress(phaseText, progressPct, fileInfo) {
+  if (state.busy && els.txPhase && phaseText) {
+    els.txPhase.textContent = phaseText;
+  }
+  if (typeof progressPct === 'number') {
+    var clamped = Math.max(0, Math.min(100, progressPct)) + '%';
+    if (els.txProgWrap) els.txProgWrap.style.display = 'block';
+    if (els.txProgFill) els.txProgFill.style.width = clamped;
+  } else if (els.txProgWrap) {
+    els.txProgWrap.style.display = 'none';
+  }
+  setFileProgressBox({ box: els.txFileBox, name: els.txFileName, stat: els.txFileStat, fill: els.txFileFill }, fileInfo || null);
 }
 
 function setBanner(kind, html, progressPct, fileInfo) {
@@ -167,42 +217,55 @@ function setBanner(kind, html, progressPct, fileInfo) {
     els.banner.className = state.open ? 'modal-open' : '';
     if (els.toastMsg) els.toastMsg.innerHTML = '';
     if (els.toastProgWrap) els.toastProgWrap.style.display = 'none';
-    if (els.txProgWrap) els.txProgWrap.style.display = 'none';
-    setFileProgress(null);
+    setFileProgressBox({ box: els.toastFileBox, name: els.toastFileName, stat: els.toastFileStat, fill: els.toastFileFill }, null);
+    if (!state.busy) {
+      if (els.txProgWrap) els.txProgWrap.style.display = 'none';
+      setFileProgressBox({ box: els.txFileBox, name: els.txFileName, stat: els.txFileStat, fill: els.txFileFill }, null);
+    }
     return;
   }
   els.banner.className = 'show ' + (kind || 'info') + (state.open ? ' modal-open' : '');
   if (els.toastMsg) els.toastMsg.innerHTML = html;
-  if (state.busy && els.txPhase && els.toastMsg) {
-    els.txPhase.textContent = els.toastMsg.textContent || 'Syncing...';
-  }
   if (typeof progressPct === 'number') {
     var clamped = Math.max(0, Math.min(100, progressPct)) + '%';
     if (els.toastProgWrap) els.toastProgWrap.style.display = 'block';
     if (els.toastProgFill) els.toastProgFill.style.width = clamped;
-    if (els.txProgWrap) els.txProgWrap.style.display = 'block';
-    if (els.txProgFill) els.txProgFill.style.width = clamped;
   } else {
     if (els.toastProgWrap) els.toastProgWrap.style.display = 'none';
-    if (els.txProgWrap) els.txProgWrap.style.display = 'none';
   }
-  setFileProgress(fileInfo || null);
+  setFileProgressBox({ box: els.toastFileBox, name: els.toastFileName, stat: els.toastFileStat, fill: els.toastFileFill }, fileInfo || null);
+  updateTransfersProgress(els.toastMsg ? els.toastMsg.textContent : '', progressPct, fileInfo);
 }
 
 function updateFabState() {
   if (!els.fab) return;
-  els.fab.classList.remove('is-ok', 'is-err', 'is-running');
+  els.fab.classList.remove('is-ok', 'is-err', 'is-running', 'is-push', 'is-flash');
   if (state.busy || (state.status && state.status.running)) {
     els.fab.classList.add('is-running');
-    els.fabLabel.textContent = 'Syncing…';
-  } else if (state.status && state.status.lastError) {
-    els.fab.classList.add('is-err');
-    els.fabLabel.textContent = 'Sync !';
-  } else if (state.status && state.status.lastSyncAt) {
-    els.fab.classList.add('is-ok');
-    els.fabLabel.textContent = 'Sync';
+    if (state.fabDir === 'upload') els.fab.classList.add('is-push');
+    var arrow = state.fabDir === 'upload' ? '↑ ' : (state.fabDir === 'pull' ? '↓ ' : '');
+    if (typeof state.fabPct === 'number') {
+      var clamped = Math.max(0, Math.min(100, Math.round(state.fabPct)));
+      els.fabLabel.textContent = arrow + clamped + '%';
+      if (els.fabFill) els.fabFill.style.width = Math.max(6, clamped) + '%';
+    } else {
+      els.fabLabel.textContent = arrow ? (arrow.trim() + ' …') : 'Sync…';
+      if (els.fabFill) els.fabFill.style.width = '18%';
+    }
   } else {
-    els.fabLabel.textContent = 'Sync';
+    if (els.fabFill) els.fabFill.style.width = '0%';
+    if (state.fabFlashText) {
+      els.fab.classList.add('is-ok', 'is-flash');
+      els.fabLabel.textContent = state.fabFlashText;
+    } else if (state.status && state.status.lastError) {
+      els.fab.classList.add('is-err');
+      els.fabLabel.textContent = 'Sync !';
+    } else if (state.status && state.status.lastSyncAt) {
+      els.fab.classList.add('is-ok');
+      els.fabLabel.textContent = 'Sync';
+    } else {
+      els.fabLabel.textContent = 'Sync';
+    }
   }
 }
 
@@ -998,10 +1061,13 @@ function submitConflictDecision(forcedChoice) {
 function openSyncModal() {
   ensureSyncDom();
   applyTheme(state.themeChoice);
-  refreshFromNative();
   state.open = true;
   els.backdrop.classList.add('open');
   if (els.banner) els.banner.classList.add('modal-open');
+  refreshFromNative();
+  if (state.busy && !state.toastDismissed && state.lastProgress) {
+    setBanner('info', esc(state.lastProgress.phaseText), state.lastProgress.barPct, state.lastProgress.file);
+  }
 }
 
 function closeSyncModal() {
@@ -1009,7 +1075,9 @@ function closeSyncModal() {
   closeSettingsModal();
   state.open = false;
   els.backdrop.classList.remove('open');
-  if (els.banner) els.banner.classList.remove('modal-open');
+  if (els.banner) {
+    els.banner.classList.remove('modal-open', 'show');
+  }
 }
 
 function openSettingsModal() {
@@ -1029,13 +1097,37 @@ function handleNativeEvent(ev) {
   if (!ev || !ev.type) return;
   var d = ev.data || {};
   if (ev.type === 'progress') {
-    var pct = d.total > 0 ? Math.round((d.current / d.total) * 100) : 15;
     if (d.running === false) {
+      state.fabPct = null;
+      state.fabDir = '';
+      state.lastProgress = null;
       setBusy(false);
       return;
     }
+    var wasBusy = state.busy;
+    if (!wasBusy) {
+      state.toastDismissed = false;
+    }
+    var filePct = (d.file && typeof d.file.pct === 'number' && (d.file.total > 0 || d.file.pct > 0))
+      ? Math.max(0, Math.min(100, Math.round(Number(d.file.pct))))
+      : null;
+    var stepPct = d.total > 0 ? Math.max(0, Math.min(100, Math.round((d.current / d.total) * 100))) : null;
+    state.fabPct = (filePct !== null) ? filePct : stepPct;
+    if (d.file && d.file.direction) {
+      state.fabDir = d.file.direction === 'pull' ? 'pull' : 'upload';
+    } else if (d.direction === 'pull_new' || d.direction === 'pull' || /pull/i.test(d.phase || '')) {
+      state.fabDir = 'pull';
+    } else if (d.direction === 'push' || /upload|push/i.test(d.phase || '')) {
+      state.fabDir = 'upload';
+    }
     setBusy(true);
-    setBanner('info', esc(d.phase || 'Syncing...') + (d.total > 0 ? (' (' + d.current + '/' + d.total + ')') : ''), pct, d.file || null);
+    var phaseText = (d.phase || 'Syncing...') + (d.total > 0 ? (' (' + d.current + '/' + d.total + ')') : '');
+    var barPct = (stepPct !== null) ? stepPct : ((filePct !== null) ? filePct : 15);
+    state.lastProgress = { phaseText: phaseText, barPct: barPct, file: d.file || null };
+    updateTransfersProgress(phaseText, barPct, d.file || null);
+    if (state.open && !state.toastDismissed) {
+      setBanner('info', esc(phaseText), barPct, d.file || null);
+    }
     return;
   }
   if (ev.type === 'log' && d.line) {
@@ -1102,6 +1194,9 @@ function handleNativeEvent(ev) {
     return;
   }
 
+  state.fabPct = null;
+  state.fabDir = '';
+  state.lastProgress = null;
   setBusy(false);
   var latestStatus = SyncApi.getStatus();
   if (latestStatus && latestStatus.ok) {
@@ -1117,44 +1212,72 @@ function handleNativeEvent(ev) {
   }
 
   if (ev.type === 'test_result' || ev.type === 'gdrive_auth_result' || ev.type === 'discover_result' || ev.type === 'compact_result') {
-    setBanner(d.ok ? 'ok' : 'err', esc(d.message || d.error || 'Done'));
+    if (!state.toastDismissed) setBanner(d.ok ? 'ok' : 'err', esc(d.message || d.error || 'Done'));
+    state.bannerAllowed = false;
+    state.toastDismissed = false;
     if (ev.type === 'compact_result') refreshHealthAndBackups();
   } else if (ev.type === 'lan_discover_result') {
-    if (d.ok && Array.isArray(d.peers) && d.peers.length > 0) {
-      var first = d.peers[0];
-      if (els.lanUrl && first.url) els.lanUrl.value = first.url;
-      if (els.lanEnabled) els.lanEnabled.checked = true;
-      saveFormConfig(true);
-      setBanner('ok', 'Found laptop <strong>' + esc(first.deviceName || 'PC') + '</strong> at ' + esc(first.url) + ' — paste the Pairing Secret and tap Test LAN.');
-    } else {
-      setBanner('err', esc(d.message || d.error || 'No laptop found on Wi-Fi LAN'));
-    }
-  } else if (ev.type === 'preview_result') {
-    if (!d.ok) {
-      setBanner('err', esc(d.error || 'Preview failed'));
-    } else {
-      var lines = ['<strong>' + esc(d.message || 'Preview ready') + '</strong>'];
-      if (Array.isArray(d.projectResults) && d.projectResults.length) {
-        d.projectResults.forEach(function (pr) { lines.push('• ' + esc(pr.message || pr.name)); });
+    if (!state.toastDismissed) {
+      if (d.ok && Array.isArray(d.peers) && d.peers.length > 0) {
+        var first = d.peers[0];
+        if (els.lanUrl && first.url) els.lanUrl.value = first.url;
+        if (els.lanEnabled) els.lanEnabled.checked = true;
+        saveFormConfig(true);
+        setBanner('ok', 'Found laptop <strong>' + esc(first.deviceName || 'PC') + '</strong> at ' + esc(first.url) + ' — paste the Pairing Secret and tap Test LAN.');
+      } else {
+        setBanner('err', esc(d.message || d.error || 'No laptop found on Wi-Fi LAN'));
       }
-      setBanner('info', lines.join('<br>'));
     }
+    state.bannerAllowed = false;
+    state.toastDismissed = false;
+  } else if (ev.type === 'preview_result') {
+    if (!state.toastDismissed) {
+      if (!d.ok) {
+        setBanner('err', esc(d.error || 'Preview failed'));
+      } else {
+        var lines = ['<strong>' + esc(d.message || 'Preview ready') + '</strong>'];
+        if (Array.isArray(d.projectResults) && d.projectResults.length) {
+          d.projectResults.forEach(function (pr) { lines.push('• ' + esc(pr.message || pr.name)); });
+        }
+        setBanner('info', lines.join('<br>'));
+      }
+    }
+    state.bannerAllowed = false;
+    state.toastDismissed = false;
   } else if (ev.type === 'sync_complete' || ev.type === 'import_result' || ev.type === 'export_result') {
     refreshHealthAndBackups();
-    if (d.cancelled) {
-      setBanner('info', esc(d.error || 'Cancelled'));
-    } else if (!d.ok) {
-      setBanner('err', esc(d.message || d.error || 'Sync finished with errors'));
+    var canShowBanner = state.open && !state.toastDismissed;
+    state.bannerAllowed = false;
+    state.toastDismissed = false;
+    var autoRef = !!(d.ok && !d.cancelled && d.chatsChanged && state.config && state.config.autoRefreshChats && !state.settingsOpen && !state.conflictData);
+
+    if (canShowBanner) {
+      if (d.cancelled) {
+        setBanner('info', esc(d.error || 'Cancelled'));
+      } else if (!d.ok) {
+        setBanner('err', esc(d.message || d.error || 'Sync finished with errors'));
+      } else {
+        var extra = d.chatsChanged
+          ? (autoRef ? ' — <strong>New chats pulled!</strong> Refreshing UI...' : ' — <strong>New chats pulled!</strong> Tap <em>Refresh</em>.')
+          : '';
+        setBanner('ok', '✓ ' + esc(d.message || 'Sync complete') + extra);
+      }
     } else {
-      var autoRef = !!(d.chatsChanged && state.config && state.config.autoRefreshChats && !state.settingsOpen && !state.conflictData);
-      var extra = d.chatsChanged
-        ? (autoRef ? ' — <strong>New chats pulled!</strong> Refreshing UI...' : ' — <strong>New chats pulled!</strong> Tap <em>Refresh</em>.')
-        : '';
-      setBanner('ok', '✓ ' + esc(d.message || 'Sync complete') + extra);
-      if (d.chatsChanged && els.softRefreshBtn) els.softRefreshBtn.style.display = 'inline-flex';
-      if (d.chatsChanged && els.reloadBtn) els.reloadBtn.style.display = 'inline-flex';
-      if (d.chatsChanged && els.toastSoftRefreshBtn) els.toastSoftRefreshBtn.style.display = 'inline-flex';
-      if (d.chatsChanged && els.toastReloadBtn) els.toastReloadBtn.style.display = 'inline-flex';
+      // Sync panel is closed (or toast dismissed): keep notification bar hidden,
+      // and briefly flash the compact Sync pill with the result!
+      if (d.ok && !d.cancelled) {
+        if (Number(d.pulled || 0) > 0 || Number(d.merged || 0) > 0 || d.chatsChanged) {
+          flashFab('✓ Pulled', 3500);
+        } else if (!d.isAuto && Number(d.pushed || 0) > 0) {
+          flashFab('✓ Synced', 3500);
+        }
+      }
+    }
+    if (d.ok && !d.cancelled && d.chatsChanged) {
+      if (els.softRefreshBtn) els.softRefreshBtn.style.display = 'inline-flex';
+      if (els.reloadBtn) els.reloadBtn.style.display = 'inline-flex';
+      if (els.toastSoftRefreshBtn) els.toastSoftRefreshBtn.style.display = 'inline-flex';
+      if (els.toastReloadBtn) els.toastReloadBtn.style.display = 'inline-flex';
       if (autoRef) {
         window.setTimeout(function () {
           if (!state.settingsOpen && !state.conflictData && !state.busy) {
@@ -1169,6 +1292,9 @@ function handleNativeEvent(ev) {
 
 function triggerGlobalAction(act) {
   if (!saveFormConfig(true)) return;
+  allowBannerForUserAction();
+  state.fabPct = null;
+  state.fabDir = (act === 'pull') ? 'pull' : ((act === 'push') ? 'upload' : '');
   if (act === 'discover') {
     setBusy(true);
     setBanner('info', 'Scanning project folders & .git remotes...');
@@ -1202,15 +1328,16 @@ function ensureSyncDom() {
   ensureSyncStyles();
   state.themeChoice = loadThemeChoice();
 
-  // Floating Sync Pill FAB
+  // Floating Sync Pill FAB (with live transfer progress fill & percentage)
   var fab = document.createElement('button');
   fab.id = 'ag-sync-fab';
   fab.type = 'button';
   fab.title = 'Antigravity Sync (Laptop ↔ Android)';
-  fab.innerHTML = '<span class="ags-dot"></span><span id="ag-sync-fab-label">Sync</span>';
+  fab.innerHTML = '<span class="ags-fab-fill" id="ag-sync-fab-fill"></span><span class="ags-dot"></span><span id="ag-sync-fab-label">Sync</span>';
   fab.addEventListener('click', openSyncModal);
   document.body.appendChild(fab);
   els.fab = fab;
+  els.fabFill = fab.querySelector('#ag-sync-fab-fill');
   els.fabLabel = fab.querySelector('#ag-sync-fab-label');
 
   // Main Material 3 Sync Sheet
@@ -1491,7 +1618,7 @@ function ensureSyncDom() {
     '      <label class="ags-switch-row"><div class="ags-switch-copy"><span class="ags-switch-label">Notify on Background Pull</span><span class="ags-switch-desc">Android notification when new messages arrive</span></div><input class="ags-switch" type="checkbox" id="ags-notify-pull" checked></label>',
     '      <label class="ags-switch-row"><div class="ags-switch-copy"><span class="ags-switch-label">Auto-Refresh UI on Pull</span><span class="ags-switch-desc">Soft-refreshes chat list automatically (~1s)</span></div><input class="ags-switch" type="checkbox" id="ags-auto-refresh" checked></label>',
     '      <div class="ags-row" style="align-items:center;margin-top:4px">',
-    '        <label class="ags-switch-row"><div class="ags-switch-copy"><span class="ags-switch-label">Auto-Sync All (JobScheduler)</span><span class="ags-switch-desc">Battery-safe Doze-aware background sync</span></div><input class="ags-switch" type="checkbox" id="ags-auto-sync"></label>',
+    '        <label class="ags-switch-row"><div class="ags-switch-copy"><span class="ags-switch-label">Auto-Pull (JobScheduler)</span><span class="ags-switch-desc">Periodic background pull (pushes remain manual)</span></div><input class="ags-switch" type="checkbox" id="ags-auto-sync"></label>',
     '        <div class="ags-field"><label>Interval</label><select class="ags-select" id="ags-auto-int"><option value="5">Every 5 min</option><option value="15">Every 15 min</option><option value="30">Every 30 min</option><option value="60">Every 60 min</option></select></div>',
     '      </div>',
     '    </div>',
@@ -1855,6 +1982,7 @@ function ensureSyncDom() {
     }
     var estMb = ((s.totalChatBytes || 0) * 0.25 / (1024 * 1024)).toFixed(1);
     if (!window.confirm('Compact merges remote delta files into a fresh full snapshot on GitHub by uploading the full chat DB (~' + estMb + ' MB compressed) from this device.\n\nTip: Small delta chains (1–4 deltas) do NOT need compacting, and compacting is faster from PC.\n\nContinue compacting from Android?')) return;
+    allowBannerForUserAction();
     setBusy(true);
     setBanner('info', 'Compacting remote delta chains and pruning old blobs...');
     SyncApi.compactRemote('');
@@ -1881,6 +2009,7 @@ function ensureSyncDom() {
       }
       var estUpload = chatItem ? fmtBytes(Math.round((chatItem.size || 0) * 0.24)) : 'the full chat DB';
       if (!window.confirm('Compact replaces this chat\'s remote deltas with a fresh full base snapshot by uploading ~' + estUpload + ' from Android.\n\nOnly needed when a chat accumulates many deltas (5+). Tip: Compacting from PC is faster.\n\nContinue?')) return;
+      allowBannerForUserAction();
       setBusy(true);
       setBanner('info', 'Compacting chat ' + esc(cmpId.slice(0, 8)) + '...');
       SyncApi.compactRemote(cmpId);
@@ -1931,6 +2060,7 @@ function ensureSyncDom() {
     if (r && r.ok) {
       if (els.lanPairCode) els.lanPairCode.value = '';
       if (r.config) populateForm(r.config, SyncApi.getStatus());
+      allowBannerForUserAction();
       setBusy(true);
       setBanner('info', esc(r.message || 'Paired with PC') + ' — testing Wi-Fi LAN...');
     } else {
@@ -1938,12 +2068,14 @@ function ensureSyncDom() {
     }
   });
   settingsBackdrop.querySelector('#ags-lan-discover').addEventListener('click', function () {
+    allowBannerForUserAction();
     setBusy(true);
     setBanner('info', 'Scanning home Wi-Fi for Antigravity PC LAN Sync server...');
     SyncApi.discoverLan();
   });
   settingsBackdrop.querySelector('#ags-lan-test').addEventListener('click', function () {
     if (!saveFormConfig(true)) return;
+    allowBannerForUserAction();
     setBusy(true);
     setBanner('info', 'Testing Direct Wi-Fi LAN connection to laptop...');
     SyncApi.testLan();
@@ -1957,7 +2089,11 @@ function ensureSyncDom() {
       setBanner('info', esc((r && r.message) || 'Cancelling active sync...'));
     });
   }
-  toast.querySelector('#ags-toast-close').addEventListener('click', function () { setBanner('', ''); });
+  toast.querySelector('#ags-toast-close').addEventListener('click', function () {
+    state.toastDismissed = true;
+    state.bannerAllowed = false;
+    setBanner('', '');
+  });
   toast.querySelector('#ags-toast-log-btn').addEventListener('click', function () {
     var open = els.toastLog.classList.toggle('open');
     this.textContent = open ? 'Logs ▾' : 'Logs ▴';
@@ -2001,6 +2137,9 @@ function ensureSyncDom() {
       var syncProj = btn.getAttribute('data-proj-sync');
       if (syncProj) {
         if (!saveFormConfig(true)) return;
+        allowBannerForUserAction();
+        state.fabPct = null;
+        state.fabDir = '';
         setBusy(true);
         setBanner('info', 'Syncing project ' + esc(syncProj) + '...');
         SyncApi.runProject(syncProj, 'bidirectional');
@@ -2009,6 +2148,7 @@ function ensureSyncDom() {
       var testProj = btn.getAttribute('data-proj-test');
       if (testProj) {
         if (!saveFormConfig(true)) return;
+        allowBannerForUserAction();
         setBusy(true);
         setBanner('info', 'Testing repository for ' + esc(testProj) + '...');
         SyncApi.testProject(testProj);
