@@ -3242,6 +3242,158 @@ async function run() {
     }
   });
 
+  await test('Real-chat convergence: exclude volatile cache, normalize RUNNING/IDLE, tail-containment, aux superset & stale downgrade guard', async () => {
+    const sqlite = require('node:sqlite');
+    const sqliteHelper = require('../lib/sqlite-helper');
+    const { ConfigStore } = require('../lib/config');
+    const { SyncEngine } = require('../lib/engine');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-conv-loop-'));
+    try {
+      // 1. Volatile agyhub_summaries_proto.pb must NEVER be tracked
+      assert.equal(pathRules.isAllowedChatRelPath('agyhub_summaries_proto.pb', true), false);
+
+      // 2. summaries-export.json ignores CASCADE_RUN_STATUS_RUNNING vs CASCADE_RUN_STATUS_IDLE
+      const s1 = Buffer.from(JSON.stringify({
+        schemaVersion: 1,
+        rows: [{
+          conversation_id: 'c1', title: 'Chat', preview: 'hi', step_count: 10,
+          last_modified_time: '2026-12-17 10:00:00+00:00',
+          workspace_uris: '["file:///c%3A/proj"]', status: 'CASCADE_RUN_STATUS_RUNNING',
+          project_id: 'p1', group_id: ''
+        }]
+      }), 'utf8');
+      const s2 = Buffer.from(JSON.stringify({
+        schemaVersion: 1,
+        rows: [{
+          conversation_id: 'c1', title: 'Chat', preview: 'hi', step_count: 10,
+          last_modified_time: '2026-12-17 10:00:00+00:00',
+          workspace_uris: '["file:///storage/emulated/0/projects/proj"]', status: 'CASCADE_RUN_STATUS_IDLE',
+          project_id: 'p1', group_id: ''
+        }]
+      }), 'utf8');
+      assert.equal(sqliteHelper.computeSummariesContentHash(s1), sqliteHelper.computeSummariesContentHash(s2));
+
+      // Helper to build a tiny trajectory SQLite DB
+      function makeStepMeta(sec, uuid) {
+        // f1 (ts) -> { f1: sec }, f12 -> uuid
+        const tsBuf = Buffer.from([0x08, sec & 0x7f]);
+        const uBuf = Buffer.from(uuid, 'utf8');
+        return Buffer.concat([
+          Buffer.from([0x0a, tsBuf.length]), tsBuf,
+          Buffer.from([0x62, uBuf.length]), uBuf
+        ]);
+      }
+      function createConvDb(filePath, stepCount, customTail, extraParent) {
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        const db = new sqlite.DatabaseSync(filePath);
+        db.exec(`
+          CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
+          CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, has_subtrajectory INTEGER, metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB, step_payload BLOB, step_format INTEGER);
+          CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);
+          CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+          CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
+          CREATE TABLE battle_mode_infos (idx INTEGER PRIMARY KEY, data BLOB);
+        `);
+        db.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 1, 1)').run('t1', 'c1');
+        const ins = db.prepare('INSERT INTO steps VALUES (?, 14, 3, 0, ?, NULL, NULL, NULL, NULL, ?, 1)');
+        for (let i = 0; i < stepCount; i++) {
+          ins.run(i, makeStepMeta(10 + i, 'u-' + i), Buffer.from('step-' + i));
+        }
+        if (Array.isArray(customTail)) {
+          let idx = stepCount;
+          for (const t of customTail) {
+            ins.run(idx++, makeStepMeta(t.sec, t.uuid), Buffer.from(t.text));
+          }
+        }
+        if (extraParent) {
+          db.prepare('INSERT INTO parent_references VALUES (0, ?)').run(Buffer.from(extraParent));
+        }
+        db.close();
+        return fs.readFileSync(filePath);
+      }
+
+      const tmp = path.join(root, 'tmp');
+      fs.mkdirSync(tmp, { recursive: true });
+
+      // 3. Tail containment: PC adds late step, Android adds early step -> Android merges [base, and, pc].
+      // When PC pulls [base, and, pc], PC must get fast_forward_remote (NOT diverged / duplicate push)!
+      const pcTail = [{ sec: 50, uuid: 'u-pc', text: 'from-pc' }];
+      const andTail = [{ sec: 30, uuid: 'u-and', text: 'from-and' }];
+      const pcBytes = createConvDb(path.join(root, 'pc-div.db'), 3, pcTail);
+      const andBytes = createConvDb(path.join(root, 'and-div.db'), 3, andTail);
+      const mergedFromAnd = sqliteHelper.mergeConversationDb(andBytes, pcBytes, tmp);
+      assert.equal(mergedFromAnd.status, 'merged');
+      assert.equal(mergedFromAnd.mergedSteps, 5);
+      const pcPullRes = sqliteHelper.mergeConversationDb(pcBytes, mergedFromAnd.mergedBytes, tmp);
+      assert.equal(pcPullRes.status, 'fast_forward_remote', 'PC must fast-forward cleanly when remote already merged PC tail');
+      assert.equal(pcPullRes.mergedSteps, 5);
+
+      // 4. Aux-only change (identical steps 0..2, remote gained parent_references row)
+      const baseAux = createConvDb(path.join(root, 'aux-base.db'), 3, null, null);
+      const remAux = createConvDb(path.join(root, 'aux-rem.db'), 3, null, 'parent-ref-1');
+      const auxRes = sqliteHelper.mergeConversationDb(baseAux, remAux, tmp);
+      assert.equal(auxRes.status, 'fast_forward_remote', 'Aux-only superset must cleanly fast_forward_remote without conflict');
+
+      // 5. Stale local downgrade guard: PC has 5 steps, Android previously synced 5 steps,
+      // then Android Core flushes stale 3-step DB onto disk -> Android bidirectional sync must NOT push 3 over 5!
+      const sharedDir = path.join(root, 'shared-store');
+      const pcApp = path.join(root, 'pc-app');
+      const pcHome = path.join(root, 'pc-sync');
+      const andApp = path.join(root, 'and-app');
+      const andHome = path.join(root, 'and-sync');
+      fs.mkdirSync(path.join(pcApp, 'conversations'), { recursive: true });
+      fs.mkdirSync(path.join(andApp, 'conversations'), { recursive: true });
+      fs.mkdirSync(sharedDir, { recursive: true });
+
+      const cid = 'conv-downgrade-guard';
+      createConvDb(path.join(pcApp, 'conversations', cid + '.db'), 5);
+      const pcCfgStore = new ConfigStore(pcHome);
+      const pcCfg = pcCfgStore.loadConfig();
+      pcCfg.provider = 'file';
+      pcCfg.fileSyncDir = sharedDir;
+      pcCfg.appDataDir = pcApp;
+      pcCfg.defaultProjectsDir = path.join(root, 'pc-proj');
+      pcCfg.syncFiles = false;
+      pcCfg.autoDiscoverGitRepos = false;
+      pcCfgStore.saveConfig(pcCfg);
+      const pcEngine = new SyncEngine(pcHome);
+      const rPc1 = await pcEngine.runSync({ direction: 'bidirectional' });
+      assert.equal(rPc1.ok, true);
+
+      const andCfgStore = new ConfigStore(andHome);
+      const andCfg = andCfgStore.loadConfig();
+      andCfg.provider = 'file';
+      andCfg.fileSyncDir = sharedDir;
+      andCfg.appDataDir = andApp;
+      andCfg.defaultProjectsDir = path.join(root, 'and-proj');
+      andCfg.syncFiles = false;
+      andCfg.autoDiscoverGitRepos = false;
+      andCfgStore.saveConfig(andCfg);
+      const andEngine = new SyncEngine(andHome);
+      const rAnd1 = await andEngine.runSync({ direction: 'bidirectional' });
+      assert.equal(rAnd1.ok, true);
+
+      // Simulate stale Core flush overwriting Android's 5-step chat back to 3 steps!
+      createConvDb(path.join(andApp, 'conversations', cid + '.db'), 3);
+      const rAnd2 = await andEngine.runSync({ direction: 'bidirectional', interactive: false });
+      assert.equal(rAnd2.ok, true);
+      assert.equal(rAnd2.plan.pushCount, 0, 'Stale 3-step downgrade must NEVER be pushed over 5-step remote chat');
+      const recoveredDig = sqliteHelper.computeConversationDigest(
+        fs.readFileSync(path.join(andApp, 'conversations', cid + '.db')), tmp
+      );
+      assert.equal(recoveredDig.stepCount, 5, 'Stale local chat must be restored to 5 steps');
+
+      // Spotless idempotent follow-up sync on both devices
+      const rAnd3 = await andEngine.runSync({ direction: 'bidirectional' });
+      const rPc2 = await pcEngine.runSync({ direction: 'bidirectional' });
+      assert.equal(rAnd3.plan.pushCount + rAnd3.plan.pullCount, 0);
+      assert.equal(rPc2.plan.pushCount + rPc2.plan.pullCount, 0);
+    } finally {
+      try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+    }
+  });
+
   console.log(`\nResults: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

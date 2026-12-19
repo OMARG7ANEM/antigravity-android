@@ -1533,6 +1533,11 @@ public final class SyncManager {
         if ("remote_ahead".equals(diffType) && !SyncConfig.CHAT_CONFLICT_KEEP_LOCAL.equals(mode)) {
             // Remote only appended new messages on top of this exact chat: nothing local is lost
             choice = "keep_remote";
+        } else if ("diverged".equals(diffType) && addedFromLocal == 0 && addedFromRemote == 0
+                && commonPrefix == localSteps && localSteps == remoteSteps
+                && !SyncConfig.CHAT_CONFLICT_KEEP_LOCAL.equals(mode)) {
+            // All chat steps are identical; only auxiliary metadata rows merged
+            choice = canMergeBoth ? "merge_both" : "keep_remote";
         } else if ("remote_ahead".equals(diffType)) {
             choice = "skip";
         } else if (localUnmodifiedVsBase && "PC".equals(remoteSide)
@@ -2337,6 +2342,33 @@ public final class SyncManager {
             if (SyncPathRules.isConversationDbKey(key) && remoteEntry != null && !remoteEntry.deleted) {
                 int remoteSteps = remoteEntry.stepCount;
                 int localSteps = localItem.entry != null ? localItem.entry.stepCount : 0;
+
+                // Guard against stale local overwrite (e.g., Antigravity Core flushing an older in-RAM
+                // DB over a freshly pulled chat): NEVER overwrite newer remote messages on bidirectional sync
+                // (unless local intentionally deleted interior steps on an unchanged remote).
+                boolean deliberateDeletion = baseEntry != null && baseEntry.contentHash != null
+                        && !baseEntry.contentHash.isEmpty() && baseEntry.contentHash.equals(remoteEntry.contentHash)
+                        && SqliteSyncHelper.hasStepIdxGap(localBytes, tempDir);
+                if (!SyncPlanner.DIR_PUSH.equals(normDir) && remoteSteps > 0 && localSteps < remoteSteps
+                        && !verifiedAgainstRemoteKeys.contains(key)
+                        && !(conflict != null && "local_wins".equals(conflict.resolution))
+                        && !deliberateDeletion) {
+                    ConflictApplyResult guardRes = handleConversationDbSync(
+                            cfg, scanner, provider, key, localItem, remoteEntry, baseEntry, remoteManifest,
+                            step, totalSteps, "Checking", interactive, isAuto, normDir,
+                            localItems, localBaseOverrides, effectivePushKeys, verifiedAgainstRemoteKeys,
+                            mergeCommonPrefixByKey, remoteRowIndexByKey, batchChoice);
+                    if (guardRes.chatsChanged) chatsChanged = true;
+                    actualMergedCount += guardRes.mergedDelta;
+                    actualPulledCount += guardRes.pulledDelta;
+                    if (!verifiedAgainstRemoteKeys.contains(key)) {
+                        continue;
+                    }
+                    localItem = localItems.get(key);
+                    if (localItem == null) continue;
+                    localBytes = localItem.readBytes();
+                    localSteps = localItem.entry != null ? localItem.entry.stepCount : 0;
+                }
                 List<SyncManifest.ChatDeltaRef> existingDeltas = remoteEntry.deltas != null
                         ? remoteEntry.deltas : new ArrayList<SyncManifest.ChatDeltaRef>();
                 long existingDeltaBytes = 0L;

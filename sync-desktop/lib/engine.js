@@ -23,6 +23,7 @@ const {
   exportSummariesJson,
   computeSummariesContentHash,
   computeConversationDigest,
+  hasStepIdxGap,
   computeConversationRowIndex,
   loadConversationRowIndex,
   saveConversationRowIndex,
@@ -936,6 +937,10 @@ class SyncEngine extends EventEmitter {
       // Remote only APPENDED new messages on top of this exact chat: nothing local is lost,
       // so add them seamlessly (never counts as an override).
       decision = { choice: 'keep_remote', appendOnly: true };
+    } else if (diffType === 'diverged' && addedFromLocal === 0 && addedFromRemote === 0
+        && commonPrefix === localSteps && localSteps === remoteSteps && mode !== 'keep_local') {
+      // All chat steps are 100% identical; only auxiliary SQLite metadata rows changed.
+      decision = { choice: canMergeBoth ? 'merge_both' : 'keep_remote', auxOnly: true };
     } else if (diffType === 'remote_ahead' && mode === 'keep_local') {
       decision = { choice: 'skip' };
     } else if (localUnmodifiedVsBase && remoteSide === 'PC' && mode !== 'keep_local') {
@@ -1639,7 +1644,7 @@ class SyncEngine extends EventEmitter {
     for (const key of effectivePushKeys) {
       step++;
       this._progress(`Preparing upload ${key}`, step, totalSteps);
-      const item = localItems.get(key);
+      let item = localItems.get(key);
       if (!item) continue;
       const conflict = conflictByKey.get(key);
       if (conflict && conflict.resolution === 'local_wins') {
@@ -1652,13 +1657,41 @@ class SyncEngine extends EventEmitter {
         } catch {}
       }
 
-      const localBytes = item.readBytes();
+      let localBytes = item.readBytes();
       const remoteEntry = remoteManifest.entries && remoteManifest.entries[key];
       const baseEntry = state.baseEntries && state.baseEntries[key];
 
       if (isConversationDbKey(key) && remoteEntry && !remoteEntry.deleted) {
-        const remoteSteps = Number(remoteEntry.stepCount || 0);
-        const localSteps = Number(item.entry.stepCount || 0);
+        let remoteSteps = Number(remoteEntry.stepCount || 0);
+        let localSteps = Number(item.entry.stepCount || 0);
+
+        // Guard against stale local overwrite (e.g., Antigravity Core flushing an older in-RAM
+        // DB over a freshly pulled chat): NEVER overwrite newer remote messages on bidirectional sync
+        // (unless local intentionally deleted interior steps on an unchanged remote).
+        if (normDir !== 'push' && remoteSteps > 0 && localSteps < remoteSteps
+            && !verifiedAgainstRemoteKeys.has(key)
+            && !(conflict && conflict.resolution === 'local_wins')
+            && !(baseEntry && baseEntry.contentHash && remoteEntry.contentHash
+                 && baseEntry.contentHash === remoteEntry.contentHash
+                 && hasStepIdxGap(localBytes, this.configStore.tempDir))) {
+          const guardRes = await this._handleConversationDbSync({
+            cfg, scanner, provider, key, localBefore: item, remoteEntry, baseEntry, remoteManifest,
+            step, totalSteps, labelPrefix: 'Checking', interactive, isAuto, normDir,
+            localItems, localBaseOverrides, effectivePushKeys, verifiedAgainstRemoteKeys,
+            mergeCommonPrefixByKey, remoteRowIndexByKey, batchState
+          });
+          if (guardRes.chatsChanged) chatsChanged = true;
+          actualMergedCount += guardRes.mergedDelta;
+          actualPulledCount += guardRes.pulledDelta;
+          // Unless conflict resolution explicitly updated localItems for push (keep_local/merge_both/custom), skip upload!
+          if (!verifiedAgainstRemoteKeys.has(key)) {
+            continue;
+          }
+          item = localItems.get(key);
+          if (!item) continue;
+          localBytes = item.readBytes();
+          localSteps = Number(item.entry.stepCount || 0);
+        }
         const existingDeltas = Array.isArray(remoteEntry.deltas) ? remoteEntry.deltas : [];
         const existingDeltaBytes = existingDeltas.reduce((acc, d) => acc + Number((d && d.size) || 0), 0);
         const isConcurrentMerge = mergeCommonPrefixByKey.has(key);

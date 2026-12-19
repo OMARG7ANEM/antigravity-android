@@ -25,9 +25,10 @@ const ALLOWED_CHAT_DIRS = new Set([
   'knowledge'
 ]);
 
-const ALLOWED_CHAT_ROOT_FILES = new Set([
-  'agyhub_summaries_proto.pb'
-]);
+// Excluded: agyhub_summaries_proto.pb (redundant local protobuf cache rewritten in
+// random Go map order with OS-specific file URIs; conversation_summaries.db
+// already syncs cleanly via chats/summaries/summaries-export.json).
+const ALLOWED_CHAT_ROOT_FILES = new Set([]);
 
 const FORBIDDEN_CHAT_NAMES = new Set([
   'jetski-standalone-oauth-token',

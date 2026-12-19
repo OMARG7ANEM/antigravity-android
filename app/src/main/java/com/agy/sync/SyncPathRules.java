@@ -42,10 +42,12 @@ public final class SyncPathRules {
             "knowledge"
     ));
 
-    /** Allowed single root files directly under appDataDir. */
-    public static final Set<String> ALLOWED_CHAT_ROOT_FILES = new HashSet<>(Arrays.asList(
-            "agyhub_summaries_proto.pb"
-    ));
+    /**
+     * Allowed single root files directly under appDataDir.
+     * Excludes agyhub_summaries_proto.pb (volatile Go-map-randomized protobuf cache;
+     * conversation_summaries.db already syncs cleanly via summaries-export.json).
+     */
+    public static final Set<String> ALLOWED_CHAT_ROOT_FILES = new HashSet<>();
 
     /** Machine-local or secret files/dirs that must NEVER be synced. */
     private static final Set<String> FORBIDDEN_CHAT_NAMES = new HashSet<>(Arrays.asList(

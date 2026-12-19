@@ -2032,6 +2032,135 @@ public final class SqliteSyncHelper {
         else cv.put(col, c.getBlob(idx));
     }
 
+    public static boolean hasStepIdxGap(byte[] dbBytes, File tempRoot) {
+        if (dbBytes == null || dbBytes.length == 0) return false;
+        File workDir = new File(tempRoot, "gap-" + UUID.randomUUID().toString());
+        if (!workDir.mkdirs() && !workDir.isDirectory()) return false;
+        SQLiteDatabase db = null;
+        try {
+            File tmpDb = new File(workDir, "conv.db");
+            writeBytes(tmpDb, dbBytes);
+            db = SQLiteDatabase.openDatabase(tmpDb.getAbsolutePath(), null, SQLiteDatabase.OPEN_READONLY);
+            if (!getTableSet(db).contains("steps")) return false;
+            Cursor c = db.rawQuery("SELECT COUNT(*), COALESCE(MAX(idx), -1) FROM steps", null);
+            if (c != null) {
+                try {
+                    if (c.moveToFirst()) {
+                        return c.getInt(0) < (c.getInt(1) + 1);
+                    }
+                } finally {
+                    c.close();
+                }
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (db != null) { try { db.close(); } catch (Throwable ignored) {} }
+            deleteRecursive(workDir);
+        }
+    }
+
+    private static boolean hasMissingStepIdxGap(List<StepSignature> sigs) {
+        for (int i = 0; i < sigs.size(); i++) {
+            if (sigs.get(i).idx != i) return true;
+        }
+        return false;
+    }
+
+    private static boolean isTailContainedIn(List<StepSignature> subSigs, int subStart,
+                                           List<StepSignature> supSigs, int supStart) {
+        int subRemaining = subSigs.size() - subStart;
+        int supRemaining = supSigs.size() - supStart;
+        if (subRemaining <= 0 || subRemaining > supRemaining) return false;
+        int j = supStart;
+        for (int i = subStart; i < subSigs.size(); i++) {
+            StepSignature sub = subSigs.get(i);
+            boolean found = false;
+            while (j < supSigs.size()) {
+                StepSignature sup = supSigs.get(j++);
+                if (sub.rowHash.equals(sup.rowHash)) {
+                    found = true;
+                    break;
+                }
+                boolean sameLogical = sub.stepType == sup.stepType && (
+                        (!sub.stepUuid.isEmpty() && sub.stepUuid.equals(sup.stepUuid))
+                                || (sub.timestampMs > 0L && sub.timestampMs == sup.timestampMs)
+                );
+                if (sameLogical && !isBetterStepVersion(sub, sup)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        return true;
+    }
+
+    private static Map<String, String> readAuxRowSignatureMap(SQLiteDatabase db, Set<String> tables) throws Exception {
+        Map<String, String> map = new HashMap<>();
+        if (tables.contains("trajectory_meta")) {
+            Cursor c = db.rawQuery("SELECT trajectory_id, cascade_id, trajectory_type, source FROM trajectory_meta ORDER BY trajectory_id ASC", null);
+            if (c != null) {
+                try {
+                    while (c.moveToNext()) {
+                        MessageDigest md = MessageDigest.getInstance("SHA-256");
+                        String tid = c.isNull(0) ? null : c.getString(0);
+                        feedStr(md, tid);
+                        feedStr(md, c.isNull(1) ? null : c.getString(1));
+                        feedStr(md, String.valueOf(c.isNull(2) ? 0 : c.getLong(2)));
+                        feedStr(md, String.valueOf(c.isNull(3) ? 0 : c.getLong(3)));
+                        map.put("tm:" + nonNull(tid), toHex(md.digest()));
+                    }
+                } finally {
+                    c.close();
+                }
+            }
+        }
+        if (tables.contains("gen_metadata")) {
+            Cursor c = db.rawQuery("SELECT idx, size, data FROM gen_metadata ORDER BY idx ASC", null);
+            if (c != null) {
+                try {
+                    while (c.moveToNext()) {
+                        int idx = c.isNull(0) ? 0 : c.getInt(0);
+                        int sz = c.isNull(1) ? 0 : c.getInt(1);
+                        byte[] data = c.isNull(2) ? null : c.getBlob(2);
+                        MessageDigest md = MessageDigest.getInstance("SHA-256");
+                        feedStr(md, String.valueOf(sz));
+                        feedBlob(md, data);
+                        map.put("gen:" + idx, toHex(md.digest()));
+                    }
+                } finally {
+                    c.close();
+                }
+            }
+        }
+        for (String tbl : new String[]{"executor_metadata", "parent_references", "battle_mode_infos"}) {
+            if (!tables.contains(tbl)) continue;
+            Cursor c = db.rawQuery("SELECT idx, data FROM \"" + tbl + "\" ORDER BY idx ASC", null);
+            if (c != null) {
+                try {
+                    while (c.moveToNext()) {
+                        int idx = c.isNull(0) ? 0 : c.getInt(0);
+                        byte[] d = c.isNull(1) ? null : c.getBlob(1);
+                        map.put(tbl + ":" + idx, d != null ? sha256Hex(d) : "NULL");
+                    }
+                } finally {
+                    c.close();
+                }
+            }
+        }
+        return map;
+    }
+
+    private static boolean isAuxMapSuperset(Map<String, String> supMap, Map<String, String> subMap) {
+        for (Map.Entry<String, String> e : subMap.entrySet()) {
+            String v = supMap.get(e.getKey());
+            if (v == null || !v.equals(e.getValue())) return false;
+        }
+        return supMap.size() > subMap.size();
+    }
+
     /**
      * Smart message-level merger for Antigravity conversation .db files.
      * Combines new messages from both PC and Android seamlessly without losing either side.
@@ -2100,6 +2229,63 @@ public final class SqliteSyncHelper {
             }
 
             byte[] localMetaBlob = readMainMetaBlob(localDb, localTables);
+
+            // When steps[0..L-1] are 100% identical (L == R == P) and only auxiliary tables changed,
+            // detect clean remote-superset or local-superset instead of falsely flagging divergence.
+            if (P == L && L == R && localBetterPrefixIdxs.isEmpty() && remoteBetterPrefixIdxs.isEmpty()) {
+                Map<String, String> localAux = readAuxRowSignatureMap(localDb, localTables);
+                Map<String, String> remoteAux = readAuxRowSignatureMap(remoteDb, remoteTables);
+                boolean remoteIsSuper = isAuxMapSuperset(remoteAux, localAux);
+                boolean localIsSuper = isAuxMapSuperset(localAux, remoteAux);
+                if (remoteIsSuper && !localIsSuper) {
+                    copyFile(remoteFile, outFile);
+                    outDb = SQLiteDatabase.openDatabase(outFile.getAbsolutePath(), null, SQLiteDatabase.OPEN_READWRITE);
+                    if (localMetaBlob != null && remoteTables.contains("trajectory_metadata_blob")) {
+                        ContentValues cv = new ContentValues();
+                        cv.put("id", "main");
+                        cv.put("data", localMetaBlob);
+                        outDb.insertWithOnConflict("trajectory_metadata_blob", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                    }
+                    checkpointTruncate(outDb);
+                    ConversationDigest finalDigest = computeConversationDigestFromDb(outDb);
+                    outDb.close();
+                    outDb = null;
+                    return new MergeResult("fast_forward_remote", readAllBytes(outFile),
+                            finalDigest != null ? finalDigest.contentHash : remoteDigest.contentHash,
+                            L, R, R, P, 0, 0);
+                }
+                if (localIsSuper && !remoteIsSuper) {
+                    return new MergeResult("local_ahead", null, localDigest.contentHash,
+                            L, R, L, P, 0, 0);
+                }
+            }
+
+            // Tail containment check: if one side already merged both devices' concurrent edits,
+            // recognize that remote already contains all local steps and fast-forward cleanly!
+            // Skip when the shorter side has an explicit interior step-idx deletion gap.
+            if (P < L && P < R && localBetterPrefixIdxs.isEmpty() && remoteBetterPrefixIdxs.isEmpty()) {
+                if (L < R && !hasMissingStepIdxGap(localSigs) && isTailContainedIn(localSigs, P, remoteSigs, P)) {
+                    copyFile(remoteFile, outFile);
+                    outDb = SQLiteDatabase.openDatabase(outFile.getAbsolutePath(), null, SQLiteDatabase.OPEN_READWRITE);
+                    if (localMetaBlob != null && remoteTables.contains("trajectory_metadata_blob")) {
+                        ContentValues cv = new ContentValues();
+                        cv.put("id", "main");
+                        cv.put("data", localMetaBlob);
+                        outDb.insertWithOnConflict("trajectory_metadata_blob", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                    }
+                    checkpointTruncate(outDb);
+                    ConversationDigest finalDigest = computeConversationDigestFromDb(outDb);
+                    outDb.close();
+                    outDb = null;
+                    return new MergeResult("fast_forward_remote", readAllBytes(outFile),
+                            finalDigest != null ? finalDigest.contentHash : remoteDigest.contentHash,
+                            L, R, R, L, 0, R - L);
+                }
+                if (L > R && !hasMissingStepIdxGap(remoteSigs) && isTailContainedIn(remoteSigs, P, localSigs, P)) {
+                    return new MergeResult("local_ahead", null, localDigest.contentHash,
+                            L, R, L, R, L - R, 0);
+                }
+            }
 
             // Pure fast-forward from remote
             if (P == L && localBetterPrefixIdxs.isEmpty() && (R > L || !remoteBetterPrefixIdxs.isEmpty())) {
@@ -2406,7 +2592,8 @@ public final class SqliteSyncHelper {
                 feedStr(md, String.valueOf(r.optInt("step_count", 0)));
                 feedStr(md, r.optString("last_modified_time", ""));
                 feedStr(md, extractWorkspaceBasenames(r.optString("workspace_uris", "[]")));
-                feedStr(md, r.optString("status", ""));
+                String st = r.optString("status", "");
+                feedStr(md, "CASCADE_RUN_STATUS_RUNNING".equals(st) ? "CASCADE_RUN_STATUS_IDLE" : st);
                 feedStr(md, r.optString("project_id", ""));
                 feedStr(md, r.optString("group_id", ""));
             }

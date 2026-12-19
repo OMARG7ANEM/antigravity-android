@@ -1312,6 +1312,100 @@ function appendSimpleIdxTable(outDb, secondDb, tableName, outTables, secondTable
   }
 }
 
+function hasStepIdxGap(dbBytes, tempRoot) {
+  if (!dbBytes || !dbBytes.length) return false;
+  const sqlite = tryLoadSqlite();
+  if (!sqlite || !sqlite.DatabaseSync) return false;
+  const workDir = path.join(tempRoot, 'gap-' + crypto.randomBytes(6).toString('hex'));
+  fs.mkdirSync(workDir, { recursive: true });
+  let db = null;
+  try {
+    const tmpDb = path.join(workDir, 'conv.db');
+    fs.writeFileSync(tmpDb, dbBytes);
+    db = new sqlite.DatabaseSync(tmpDb, { readOnly: true });
+    if (!getTableSet(db).has('steps')) return false;
+    const r = db.prepare('SELECT COUNT(*) AS c, COALESCE(MAX(idx), -1) AS m FROM steps').get();
+    return Number(r.c || 0) < Number(r.m ?? -1) + 1;
+  } catch {
+    return false;
+  } finally {
+    if (db) { try { db.close(); } catch {} }
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+function hasMissingStepIdxGap(sigs) {
+  for (let i = 0; i < sigs.length; i++) {
+    if (sigs[i].idx !== i) return true;
+  }
+  return false;
+}
+
+function isTailContainedIn(subSigs, subStart, supSigs, supStart) {
+  const subRemaining = subSigs.length - subStart;
+  const supRemaining = supSigs.length - supStart;
+  if (subRemaining <= 0 || subRemaining > supRemaining) return false;
+  let j = supStart;
+  for (let i = subStart; i < subSigs.length; i++) {
+    const sub = subSigs[i];
+    let found = false;
+    while (j < supSigs.length) {
+      const sup = supSigs[j++];
+      if (sub.rowHash === sup.rowHash) {
+        found = true;
+        break;
+      }
+      const sameLogical = sub.stepType === sup.stepType && (
+        (sub.stepUuid && sub.stepUuid === sup.stepUuid) ||
+        (sub.timestampMs > 0 && sub.timestampMs === sup.timestampMs)
+      );
+      if (sameLogical && !isBetterStepVersion(sub, sup)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+
+function readAuxRowSignatureMap(db, tables) {
+  const map = new Map();
+  if (tables.has('trajectory_meta')) {
+    for (const r of db.prepare('SELECT trajectory_id, cascade_id, trajectory_type, source FROM trajectory_meta ORDER BY trajectory_id ASC').all()) {
+      const h = crypto.createHash('sha256');
+      feedStr(h, r.trajectory_id);
+      feedStr(h, r.cascade_id);
+      feedStr(h, Number(r.trajectory_type || 0));
+      feedStr(h, Number(r.source || 0));
+      map.set(`tm:${String(r.trajectory_id || '')}`, h.digest('hex'));
+    }
+  }
+  if (tables.has('gen_metadata')) {
+    for (const r of db.prepare('SELECT idx, size, data FROM gen_metadata ORDER BY idx ASC').all()) {
+      const sz = (r.size !== null && r.size !== undefined) ? Number(r.size) : 0;
+      const h = crypto.createHash('sha256');
+      feedStr(h, sz);
+      feedBlob(h, r.data);
+      map.set(`gen:${Number(r.idx || 0)}`, h.digest('hex'));
+    }
+  }
+  for (const tbl of ['executor_metadata', 'parent_references', 'battle_mode_infos']) {
+    if (!tables.has(tbl)) continue;
+    for (const r of db.prepare(`SELECT idx, data FROM "${tbl}" ORDER BY idx ASC`).all()) {
+      map.set(`${tbl}:${Number(r.idx || 0)}`, r.data ? sha256Hex(Buffer.from(r.data)) : 'NULL');
+    }
+  }
+  return map;
+}
+
+function isAuxMapSuperset(supMap, subMap) {
+  for (const [k, v] of subMap.entries()) {
+    if (supMap.get(k) !== v) return false;
+  }
+  return supMap.size > subMap.size;
+}
+
 /**
  * Smart message-level merger for Antigravity conversation .db files.
  * - Identical semantic content -> 'unchanged' (no writes, no push!)
@@ -1390,6 +1484,103 @@ function mergeConversationDb(localDbBytes, remoteDbBytes, tempRoot) {
         continue;
       }
       break;
+    }
+
+    // When steps[0..L-1] are 100% identical (L === R === P) and only auxiliary tables
+    // (gen_metadata / executor_metadata / parent_references / battle_mode_infos) changed,
+    // detect clean remote-superset or local-superset instead of falsely claiming divergence.
+    if (P === L && L === R && localBetterPrefixIdxs.length === 0 && remoteBetterPrefixIdxs.length === 0) {
+      const localAux = readAuxRowSignatureMap(localDb, localTables);
+      const remoteAux = readAuxRowSignatureMap(remoteDb, remoteTables);
+      const remoteIsSuper = isAuxMapSuperset(remoteAux, localAux);
+      const localIsSuper = isAuxMapSuperset(localAux, remoteAux);
+      if (remoteIsSuper && !localIsSuper) {
+        let localMetaBlob = null;
+        if (localTables.has('trajectory_metadata_blob')) {
+          const mb = localDb.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").get();
+          if (mb && mb.data) localMetaBlob = mb.data;
+        }
+        fs.copyFileSync(remotePath, outPath);
+        outDb = new sqlite.DatabaseSync(outPath);
+        if (localMetaBlob && remoteTables.has('trajectory_metadata_blob')) {
+          outDb.prepare("INSERT OR REPLACE INTO trajectory_metadata_blob (id, data) VALUES ('main', ?)").run(localMetaBlob);
+        }
+        outDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        const finalDigest = computeConversationDigestFromDb(outDb);
+        outDb.close();
+        outDb = null;
+        return {
+          status: 'fast_forward_remote',
+          mergedBytes: fs.readFileSync(outPath),
+          contentHash: finalDigest ? finalDigest.contentHash : remoteDigest.contentHash,
+          localSteps: L,
+          remoteSteps: R,
+          mergedSteps: R,
+          commonPrefix: P,
+          addedFromLocal: 0,
+          addedFromRemote: 0
+        };
+      }
+      if (localIsSuper && !remoteIsSuper) {
+        return {
+          status: 'local_ahead',
+          mergedBytes: null,
+          contentHash: localDigest.contentHash,
+          localSteps: L,
+          remoteSteps: R,
+          mergedSteps: L,
+          commonPrefix: P,
+          addedFromLocal: 0,
+          addedFromRemote: 0
+        };
+      }
+    }
+
+    // Tail containment check: if one side already merged both devices' concurrent edits
+    // (e.g. remote = [0..P-1] + other_tail + local_tail), recognize that remote already
+    // contains all local steps and fast-forward cleanly instead of merging a second time!
+    // Skip when the shorter side has an explicit interior step-idx deletion gap.
+    if (P < L && P < R && localBetterPrefixIdxs.length === 0 && remoteBetterPrefixIdxs.length === 0) {
+      if (L < R && !hasMissingStepIdxGap(localSigs) && isTailContainedIn(localSigs, P, remoteSigs, P)) {
+        let localMetaBlob = null;
+        if (localTables.has('trajectory_metadata_blob')) {
+          const mb = localDb.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").get();
+          if (mb && mb.data) localMetaBlob = mb.data;
+        }
+        fs.copyFileSync(remotePath, outPath);
+        outDb = new sqlite.DatabaseSync(outPath);
+        if (localMetaBlob && remoteTables.has('trajectory_metadata_blob')) {
+          outDb.prepare("INSERT OR REPLACE INTO trajectory_metadata_blob (id, data) VALUES ('main', ?)").run(localMetaBlob);
+        }
+        outDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        const finalDigest = computeConversationDigestFromDb(outDb);
+        outDb.close();
+        outDb = null;
+        return {
+          status: 'fast_forward_remote',
+          mergedBytes: fs.readFileSync(outPath),
+          contentHash: finalDigest ? finalDigest.contentHash : remoteDigest.contentHash,
+          localSteps: L,
+          remoteSteps: R,
+          mergedSteps: R,
+          commonPrefix: L,
+          addedFromLocal: 0,
+          addedFromRemote: R - L
+        };
+      }
+      if (L > R && !hasMissingStepIdxGap(remoteSigs) && isTailContainedIn(remoteSigs, P, localSigs, P)) {
+        return {
+          status: 'local_ahead',
+          mergedBytes: null,
+          contentHash: localDigest.contentHash,
+          localSteps: L,
+          remoteSteps: R,
+          mergedSteps: L,
+          commonPrefix: R,
+          addedFromLocal: L - R,
+          addedFromRemote: 0
+        };
+      }
     }
 
     // Pure fast-forward from remote (remote has all local messages + new messages!)
@@ -2190,7 +2381,7 @@ function computeSummariesContentHash(jsonBytes) {
     feedStr(hasher, Number(r.step_count || 0));
     feedStr(hasher, String(r.last_modified_time || ''));
     feedStr(hasher, extractWorkspaceBasenames(r.workspace_uris));
-    feedStr(hasher, String(r.status || ''));
+    feedStr(hasher, String(r.status || '') === 'CASCADE_RUN_STATUS_RUNNING' ? 'CASCADE_RUN_STATUS_IDLE' : String(r.status || ''));
     feedStr(hasher, String(r.project_id || ''));
     feedStr(hasher, String(r.group_id || ''));
   }
@@ -2383,6 +2574,7 @@ module.exports = {
   readStandaloneDbBytes,
   writeDbAtomically,
   computeConversationDigest,
+  hasStepIdxGap,
   computeConversationRowIndex,
   loadConversationRowIndex,
   saveConversationRowIndex,

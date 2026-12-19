@@ -12,7 +12,7 @@ namespace AntigravitySyncSetup
 {
     public class SetupForm : Form
     {
-        private const string AppVersion = "2.6.2";
+        private const string AppVersion = "2.6.3";
         private const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\AntigravitySync";
 
         private TextBox _pathBox;
